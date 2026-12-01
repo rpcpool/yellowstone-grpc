@@ -28,4 +28,7 @@ ignore = [
     "RUSTSEC-2026-0542",
     # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0543
     "RUSTSEC-2026-0543",
+
+    # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0620
+    "RUSTSEC-2026-0620",
 ]

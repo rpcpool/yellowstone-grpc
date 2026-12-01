@@ -10,6 +10,10 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+### Misc
+
+- plugin: block reconstruction frees the banks it evicts on a thread of its own, `solGrpcBankDrop`, instead of in its task. The thread takes the scheduling policy of the thread that loads the plugin. An unload stops it after its current chore and joins it once the runtime has shut down, so it never runs after the unload returns.
+
 ## 2026-11-27
 
 - yellowstone-grpc-geyser 17.0.3
