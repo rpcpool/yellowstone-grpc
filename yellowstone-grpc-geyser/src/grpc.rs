@@ -1,3 +1,5 @@
+#[cfg(doc)]
+use crate::reverse_index::OwnerIndexes;
 use {
     crate::{
         auth::{
@@ -5,7 +7,7 @@ use {
             TrustedMetadataAuthenticator,
         },
         billing::{BillingMeteredManager, HttpBillingEventSink},
-        block_reconstruction_v2::BlockMachineStorage,
+        block_reconstruction::ReplayStoredSlotsRequest,
         config::{AuthConfig, AuthKind, BillingConfig, ConfigGrpc, GrpcAddress, GrpcTlsConfig},
         contact_info::{self, ContactInfoState},
         file_watcher::FileWatcher,
@@ -24,11 +26,15 @@ use {
                 name::FilterNames,
                 DeshredFilter, Filter,
             },
-            message::{CommitmentLevel, Message, MessageBlockMeta, MessageSlot, SlotStatus},
+            message::{CommitmentLevel, Message, MessageBlockMeta, SlotStatus},
             proto::geyser_server::{Geyser, GeyserServer},
         },
         ratelimit::{MethodRatelimiter, PrometheusRatelimitCallbacks},
-        stream::{tokio::BatchStreamUnboundedReceiver, BatchStream, BatchStreamExt, Buffer},
+        reverse_index::{
+            ClientIndexing, IndexChange, IndexKey, IndexWorkLimits, LeaveOnDrop,
+            INDEX_KEYS_PER_STEP,
+        },
+        stream::{tokio::BatchStreamUnboundedReceiver, BatchStream},
         util::stream::{
             load_aware_channel, LoadAwareReceiver, LoadAwareSender, SendError, TrySendError,
             UnitWeigher, Weigher,
@@ -37,14 +43,13 @@ use {
     },
     anyhow::Context as _,
     bytesize::ByteSize,
-    futures::Stream,
+    futures::{future::OptionFuture, Stream, StreamExt},
     log::{error, info},
-    prost_types::Timestamp,
     rustls::{
         pki_types::{pem::PemObject, PrivateKeyDer},
         ServerConfig,
     },
-    solana_clock::{BankId, Slot, MAX_RECENT_BLOCKHASHES},
+    solana_clock::{Slot, MAX_RECENT_BLOCKHASHES},
     std::{
         collections::HashMap,
         io,
@@ -58,13 +63,12 @@ use {
             Arc, Mutex as StdMutex, PoisonError,
         },
         task::{Context, Poll},
-        time::SystemTime,
     },
     tokio::{
         io::{AsyncRead, AsyncWrite},
         net::UnixListener,
         sync::{broadcast, mpsc, oneshot, Mutex, RwLock, Semaphore},
-        time::{sleep, Duration},
+        time::{sleep, sleep_until, Duration, Instant},
     },
     tokio_rustls::{rustls, TlsAcceptor},
     tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream, UnixListenerStream},
@@ -321,19 +325,6 @@ impl BlockMetaStorage {
     }
 }
 
-/// What geyser_loop hands to block reconstruction, named by whether it was broadcast: that,
-/// not how many messages it holds, decides whether it can be a replay cut.
-#[derive(Clone)]
-pub enum BlockReconstructionMessage {
-    /// A batch geyser_loop broadcast on the processed channel before handing it over: this
-    /// very `Arc`, so a client can find it on its live receiver by pointer.
-    BroadcastBatch(Arc<Vec<Message>>),
-    /// An event geyser_loop does not broadcast: a block meta, footer or commitment status,
-    /// which block reconstruction holds until the bank seals and then broadcasts in its own
-    /// batches.
-    SealGated(Message),
-}
-
 pub type BroadcastedMessage = Arc<Vec<Message>>;
 
 /// Weighs a Subscribe queue update with `WeightScales::update_weight`. Errors weigh `1`.
@@ -348,7 +339,7 @@ impl Weigher for WeightScales {
 }
 
 /// Sender half of a Subscribe queue.
-type SubscribeSender = LoadAwareSender<TonicResult<FilteredUpdate>, WeightScales>;
+pub type SubscribeSender = LoadAwareSender<TonicResult<FilteredUpdate>, WeightScales>;
 
 /// Sender half of a SubscribeDeshred queue, which bounds the number of queued updates.
 type DeshredSubscribeSender = LoadAwareSender<
@@ -356,22 +347,185 @@ type DeshredSubscribeSender = LoadAwareSender<
     UnitWeigher<TonicResult<FilteredUpdateDeshred>>,
 >;
 
+/// The broadcast channel of each commitment level, and the index change senders of the owners
+/// that deliver through an index.
+///
+/// Each level has one owner, its only sender: `geyser_loop` at processed, and block
+/// reconstruction at confirmed and finalized. A client whose filter has index keys sends its
+/// index changes to its level's owner, which then queues the client's updates straight into the
+/// client's queue. Any other client reads its level's channel.
+///
+/// # Examples
+///
+/// ```ignore
+/// let (broadcast, [geyser_loop_changes_rx, mut reconstruction_changes_rx]) =
+///     SubscriberChannels::new(processed, confirmed, finalized)
+///         .with_indexing(IndexWorkLimits::default());
+/// let broadcast_rx = broadcast.subscribe(CommitmentLevel::Confirmed);
+/// let index_change = IndexChange::Join(new_subscriber, Some(broadcast_rx));
+/// broadcast.send_index_change(CommitmentLevel::Confirmed, index_change);
+/// // Block reconstruction, the confirmed owner, takes it in and sends through its indexes.
+/// let mut owner_indexes = OwnerIndexes::new(broadcast);
+/// let received_index_change = reconstruction_changes_rx.recv().await.expect("an index change");
+/// owner_indexes.take_index_change(received_index_change);
+/// owner_indexes.send_batch(CommitmentLevel::Confirmed, message_batch);
+/// ```
 #[derive(Debug, Clone)]
 pub struct SubscriberChannels {
     processed: broadcast::Sender<BroadcastedMessage>,
     confirmed: broadcast::Sender<BroadcastedMessage>,
     finalized: broadcast::Sender<BroadcastedMessage>,
+    /// The index change senders of [`GrpcService::geyser_loop`] and
+    /// [`GrpcService::block_reconstruction_loop`], or [`None`] when indexing is off.
+    index_change_txs: Option<[mpsc::UnboundedSender<IndexChange>; 2]>,
+    /// How much index work each owner does, and how often.
+    index_work_limits: IndexWorkLimits,
 }
 
 impl SubscriberChannels {
+    /// Creates the three broadcast channels, with indexing off.
+    ///
+    /// # Arguments
+    ///
+    /// * `processed` - The processed channel's capacity, in batches.
+    /// * `confirmed` - The confirmed channel's capacity, in batches.
+    /// * `finalized` - The finalized channel's capacity, in batches.
+    ///
+    /// # Returns
+    ///
+    /// Channels with no owner to deliver through, until `with_indexing` adds them, and the default
+    /// [`IndexWorkLimits`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if a capacity is `0` or above `usize::MAX / 2`, as [`broadcast::channel`] does.
     pub fn new(processed: usize, confirmed: usize, finalized: usize) -> Self {
         Self {
             processed: broadcast::channel(processed).0,
             confirmed: broadcast::channel(confirmed).0,
             finalized: broadcast::channel(finalized).0,
+            index_change_txs: None,
+            index_work_limits: IndexWorkLimits::default(),
         }
     }
 
+    /// Turns indexing on, with an index change channel for each owner.
+    ///
+    /// # Arguments
+    ///
+    /// * `index_work_limits` - How much index work each owner does, and how often.
+    ///
+    /// # Returns
+    ///
+    /// The channels with the owners' index change senders and `index_work_limits`, and the
+    /// index change receivers of [`GrpcService::geyser_loop`] and
+    /// [`GrpcService::block_reconstruction_loop`], in that order.
+    fn with_indexing(
+        mut self,
+        index_work_limits: IndexWorkLimits,
+    ) -> (Self, [mpsc::UnboundedReceiver<IndexChange>; 2]) {
+        let (geyser_loop_changes_tx, geyser_loop_changes_rx) = mpsc::unbounded_channel();
+        let (reconstruction_changes_tx, reconstruction_changes_rx) = mpsc::unbounded_channel();
+        self.index_change_txs = Some([geyser_loop_changes_tx, reconstruction_changes_tx]);
+        self.index_work_limits = index_work_limits;
+        (self, [geyser_loop_changes_rx, reconstruction_changes_rx])
+    }
+
+    /// The index limits each owner's [`OwnerIndexes`] keeps to.
+    ///
+    /// # Returns
+    ///
+    /// The [`IndexWorkLimits`] from `with_indexing`, or the default ones.
+    pub const fn index_work_limits(&self) -> IndexWorkLimits {
+        self.index_work_limits
+    }
+
+    /// Sends an index change to the owner of `commitment_level`: [`GrpcService::geyser_loop`] at
+    /// processed, [`GrpcService::block_reconstruction_loop`] at confirmed and finalized.
+    ///
+    /// # Arguments
+    ///
+    /// * `commitment_level` - The commitment level of the client's indexed subscriber.
+    /// * `index_change` - The index change to send.
+    ///
+    /// # Returns
+    ///
+    /// [`None`] once the owner's channel holds the index change, or the index change itself
+    /// when indexing is off or the owner has stopped, so the client can take back what it holds.
+    #[allow(rustdoc::private_intra_doc_links)]
+    pub fn send_index_change(
+        &self,
+        commitment_level: CommitmentLevel,
+        index_change: IndexChange,
+    ) -> Option<IndexChange> {
+        let Some(index_change_txs) = &self.index_change_txs else {
+            return Some(index_change);
+        };
+        let index_change_tx_index = usize::from(commitment_level != CommitmentLevel::Processed);
+        index_change_txs[index_change_tx_index]
+            .send(index_change)
+            .err()
+            .map(|unsent_change| unsent_change.0)
+    }
+
+    /// The index keys of `client_filter`, when indexing is on, in the [`Arc`] of
+    /// `held_index_keys` when the two lists are equal.
+    ///
+    /// An owner compares key lists by [`Arc`] only, so a client that keeps its keys keeps its
+    /// [`Arc`] too, and its owner replaces the indexed subscriber's filter in place.
+    ///
+    /// # Arguments
+    ///
+    /// * `client_filter` - The client's filter.
+    /// * `held_index_keys` - The key list the client holds, or [`None`].
+    ///
+    /// # Returns
+    ///
+    /// The keys from [`Filter::index_keys`], `held_index_keys` itself when it lists the same
+    /// keys, or [`None`] when indexing is off or [`Filter::index_keys`] gives [`None`].
+    pub fn index_keys(
+        &self,
+        client_filter: &Filter,
+        held_index_keys: Option<&Arc<[IndexKey]>>,
+    ) -> Option<Arc<[IndexKey]>> {
+        self.index_change_txs.as_ref()?;
+        let listed_index_keys = client_filter.index_keys()?;
+        match held_index_keys {
+            Some(held_index_keys) if held_index_keys[..] == listed_index_keys[..] => {
+                Some(Arc::clone(held_index_keys))
+            }
+            _ => Some(listed_index_keys.into()),
+        }
+    }
+
+    /// A guard that has the owners remove the client's indexed subscriber when the client's task
+    /// ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `session_id` - The client's session id.
+    ///
+    /// # Returns
+    ///
+    /// The [`LeaveOnDrop`], which leaves both owners until [`LeaveOnDrop::leave_only`] names
+    /// one, or [`None`] when indexing is off.
+    pub fn leave_on_drop(&self, session_id: usize) -> Option<LeaveOnDrop> {
+        let index_change_txs = self.index_change_txs.clone()?;
+        Some(LeaveOnDrop {
+            session_id,
+            index_change_txs: index_change_txs.map(Some),
+        })
+    }
+
+    /// The broadcast sender of a commitment channel.
+    ///
+    /// # Arguments
+    ///
+    /// * `commitment` - The channel.
+    ///
+    /// # Returns
+    ///
+    /// The channel's [`broadcast::Sender`].
     #[inline]
     const fn sender(&self, commitment: CommitmentLevel) -> &broadcast::Sender<BroadcastedMessage> {
         match commitment {
@@ -381,11 +535,34 @@ impl SubscriberChannels {
         }
     }
 
+    /// Broadcasts `messages` on the `commitment` channel, and drops them if no receiver is
+    /// subscribed.
+    ///
+    /// An indexed client gets nothing sent here: each level's owner sends through its
+    /// [`OwnerIndexes`], which calls this after it delivers the batch.
+    ///
+    /// # Arguments
+    ///
+    /// * `commitment` - The channel.
+    /// * `messages` - The batch to broadcast.
+    ///
+    /// # Returns
+    ///
+    /// How many receivers the batch reached, `0` when none is subscribed.
     #[inline]
-    pub fn send(&self, commitment: CommitmentLevel, messages: BroadcastedMessage) {
-        let _ = self.sender(commitment).send(messages);
+    pub fn send(&self, commitment: CommitmentLevel, messages: BroadcastedMessage) -> usize {
+        self.sender(commitment).send(messages).unwrap_or(0)
     }
 
+    /// Subscribes a new receiver to the `commitment` channel.
+    ///
+    /// # Arguments
+    ///
+    /// * `commitment` - The channel.
+    ///
+    /// # Returns
+    ///
+    /// A receiver that gets every batch broadcast on the channel after this call.
     #[inline]
     pub fn subscribe(
         &self,
@@ -400,7 +577,9 @@ impl SubscriberChannels {
 /// once, when first received from the geyser plugin.
 type DeshredBroadcastedMessage = Message;
 
+/// One item of a [`Replay`]: one message, or the messages of a batch in a range.
 pub enum ReplayResponseMessageType {
+    /// One message.
     Single(Message),
     /// The messages of `batch` in `range`, so part of a shared batch is replayed without a copy.
     Batch(Arc<Vec<Message>>, Range<usize>),
@@ -467,151 +646,6 @@ pub struct Replay {
     pub bank_id_span: Option<BankSpan>,
     pub cut: ReplayCut,
 }
-
-/// Where block reconstruction stands against the broadcast channels (live), so each replay it builds
-/// can say where it ends: its [`ReplayCut`], made by [`BroadcastPosition::cut`].
-///
-/// A replay is built at one moment, R, but the client's live receiver was subscribed earlier,
-/// at L. To join the two, the client needs R as a point on the channel. Two tasks feed the
-/// processed channel:
-///
-/// - [`GrpcService::geyser_loop`] broadcasts the raw batches (accounts, transactions, entries,
-///   lifecycle statuses) as they arrive from the plugin, then hands each to block
-///   reconstruction;
-/// - [`GrpcService::block_reconstruction_loop`] broadcasts what it builds once a bank seals:
-///   its Block, footer and block meta, and its commitment statuses.
-///
-/// So R is two batches: the last raw batch block reconstruction took in from geyser_loop, and
-/// the last batch it broadcast itself. Both are kept here as the very `Arc` that went out, so
-/// the client can find them on its receiver with [`Arc::ptr_eq`]. The confirmed and finalized
-/// channels are fed by block reconstruction, plus the lifecycle statuses the plugin entry point
-/// sends there, so only the second batch counts for them.
-///
-/// ```text
-/// time ──────────────────────────────────────────►
-/// channel:   b1   b2   b3   b4   b5   b6
-///          L                R
-/// replay:    b1   b2   b3   b4
-/// live:      b1   b2   b3   b4   b5   b6
-///                      ▲    ▲
-///              last_sent    last_taken_in
-/// ```
-///
-/// It is updated by [`GrpcService::take_in`]. When a replay is built, [`Self::cut`] makes the
-/// replay's [`ReplayCut`] from it.
-///
-/// # Examples
-///
-/// ```ignore
-/// let mut position = BroadcastPosition::default();
-/// // In `take_in`: record each raw batch taken in, and broadcast through `send`.
-/// position.last_taken_in = Some(Arc::clone(&batch));
-/// position.send(&broadcast, CommitmentLevel::Processed, block_messages);
-/// // When building a replay at `commitment`:
-/// let cut = position.cut(commitment);
-/// ```
-#[derive(Default)]
-struct BroadcastPosition {
-    /// The last raw batch taken in from geyser_loop. Raw batches go out on the processed
-    /// channel only.
-    last_taken_in: Option<BroadcastedMessage>,
-    /// The last batch block reconstruction broadcast on each channel, indexed by
-    /// [`Self::index`]: processed, confirmed, finalized.
-    last_sent: [Option<BroadcastedMessage>; 3],
-    /// Banks whose block, block meta and Processed status went out at processed, with their
-    /// slot. A bank sealed but not in here is still waiting for its Processed status, so a
-    /// processed replay sends only its data. Pruned below the oldest replayable slot.
-    sent_at_processed: HashMap<BankId, Slot>,
-    /// Processed replays waiting for the next raw batch taken in. See
-    /// [`ReplayCut::next_taken_in`].
-    waiting_next_taken_in: Vec<oneshot::Sender<BroadcastedMessage>>,
-}
-
-impl BroadcastPosition {
-    /// The slot in [`Self::last_sent`] for a commitment channel.
-    ///
-    /// # Arguments
-    ///
-    /// * `commitment` - The channel.
-    ///
-    /// # Returns
-    ///
-    /// `0` for processed, `1` for confirmed, `2` for finalized.
-    const fn index(commitment: CommitmentLevel) -> usize {
-        match commitment {
-            CommitmentLevel::Processed => 0,
-            CommitmentLevel::Confirmed => 1,
-            CommitmentLevel::Finalized => 2,
-        }
-    }
-
-    /// Broadcasts `messages` on the `commitment` channel and records it as that channel's
-    /// last batch sent.
-    ///
-    /// # Arguments
-    ///
-    /// * `broadcast` - The commitment channels.
-    /// * `commitment` - The channel to send on.
-    /// * `messages` - The batch to send.
-    fn send(
-        &mut self,
-        broadcast: &SubscriberChannels,
-        commitment: CommitmentLevel,
-        messages: BroadcastedMessage,
-    ) {
-        broadcast.send(commitment, Arc::clone(&messages));
-        self.last_sent[Self::index(commitment)] = Some(messages);
-    }
-
-    /// Where a replay at `commitment` built now ends. At processed, it also registers the
-    /// replay for the next raw batch taken in.
-    ///
-    /// The cut means the same at every commitment: where the replay ends on that channel. It
-    /// needs more at processed only because that channel has two senders out of step:
-    ///
-    /// ```text
-    /// plugin ──► geyser_loop ──(1) broadcast raw batch ──────────────► processed channel
-    ///                 │                                                      ▲
-    ///                 └──(2) hand over ──► block reconstruction ──(3) Block, meta, statuses
-    ///                                      (builds the replay)
-    /// ```
-    ///
-    /// - Processed: [`GrpcService::geyser_loop`] broadcasts a raw batch at (1) before block
-    ///   reconstruction takes it in at (2), so whether a raw batch is in the replay depends on
-    ///   whether it was taken in: [`ReplayCut::last_taken_in`]. One raw batch can be broadcast
-    ///   before the client subscribed and handed over after the replay was built, in neither:
-    ///   [`ReplayCut::next_taken_in`]. Block reconstruction's own batches at (3) are cut by
-    ///   [`ReplayCut::last_sent`].
-    /// - Confirmed and finalized: block reconstruction sends a bank's whole content there
-    ///   itself, when the bank reaches that level, and builds the replay between two of its own
-    ///   broadcasts. Everything up to [`ReplayCut::last_sent`] is in the replay, everything after
-    ///   is not, and no raw batch is in flight between two tasks: `last_taken_in` and
-    ///   `next_taken_in` are [`None`]. The lifecycle statuses the plugin entry point also sends
-    ///   there are never in a replay, so they need no cut.
-    ///
-    /// # Arguments
-    ///
-    /// * `commitment` - The replay's commitment.
-    ///
-    /// # Returns
-    ///
-    /// The [`ReplayCut`]: [`ReplayCut::last_taken_in`] and [`ReplayCut::next_taken_in`] at
-    /// processed only, and [`ReplayCut::last_sent`] for the `commitment` channel.
-    fn cut(&mut self, commitment: CommitmentLevel) -> ReplayCut {
-        let processed = commitment == CommitmentLevel::Processed;
-        ReplayCut {
-            last_taken_in: processed.then(|| self.last_taken_in.clone()).flatten(),
-            last_sent: self.last_sent[Self::index(commitment)].clone(),
-            next_taken_in: processed.then(|| {
-                let (tx, rx) = oneshot::channel();
-                self.waiting_next_taken_in.push(tx);
-                rx
-            }),
-        }
-    }
-}
-
-type ReplayStoredSlotsRequest = (CommitmentLevel, Slot, oneshot::Sender<ReplayedResponse>);
 
 ///
 /// Tracks the number of active subscriptions per subscriber ID. When a new subscription is created, it increments the count for that subscriber ID. When the subscription is dropped, it decrements the count. If the count exceeds the configured limit,
@@ -711,7 +745,7 @@ enum ClientSnapshotReplayError {
 /// session.disconnect_reason = disconnect.end(stream_tx, &task_tracker);
 /// ```
 #[derive(Debug)]
-struct Disconnect {
+pub struct Disconnect {
     reason: &'static str,
     status: Option<Status>,
 }
@@ -794,20 +828,64 @@ impl Disconnect {
 }
 
 /// What a request reader sends its client loop: a new filter, or why it stopped reading.
-type ClientRequest<F> = Result<F, Disconnect>;
+pub type ClientRequest<F> = Result<F, Disconnect>;
 
-struct ClientSession {
-    id: usize,
-    subscriber_id: String,
+/// One Subscribe client's session: its session id, filter and disconnect reason, its
+/// subscription permit, and the sender whose drop tells the request task that the client's live
+/// stream has started.
+///
+/// Dropping it counts the disconnect under its reason, takes it out of the subscription
+/// metrics, and cancels its cancellation token.
+///
+/// # Examples
+///
+/// ```ignore
+/// let (client_live_tx, client_live_rx) = oneshot::channel();
+/// let mut session = ClientSession::new(
+///     session_id,
+///     subscriber_id,
+///     endpoint,
+///     cancellation_token,
+///     subscription_permit,
+/// );
+/// session.client_live_tx = Some(client_live_tx);
+/// session.set_filter(new_filter);
+/// session.client_live_tx = None;
+/// session.disconnect_reason = "client_disconnect";
+/// drop(session);
+/// ```
+pub struct ClientSession {
+    pub id: usize,
+    pub subscriber_id: String,
     endpoint: String,
-    filter: Filter,
-    cancellation_token: CancellationToken,
-    disconnect_reason: &'static str,
+    /// The client's filter, shared with its indexed subscriber while the client is indexed.
+    pub filter: Arc<Filter>,
+    pub cancellation_token: CancellationToken,
+    pub disconnect_reason: &'static str,
     /// Must own it so that when the session is dropped, the subscription count is decremented.
     _subscription_permit: Option<SubscriptionOwnedPermit>,
+    /// Dropped where [`GrpcService::client_loop`] starts the live stream, which lets
+    /// [`GrpcService::read_requests`] post the client's later filter changes. [`None`] when no
+    /// request task waits for it.
+    client_live_tx: Option<oneshot::Sender<()>>,
 }
 
 impl ClientSession {
+    /// Creates a session with the default filter, which matches nothing, and counts it in the
+    /// subscription metrics.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The client's session id.
+    /// * `subscriber_id` - The client's subscriber id, or [`None`] for `UNKNOWN`.
+    /// * `endpoint` - The endpoint the client named in its `x-endpoint` header, or empty.
+    /// * `cancellation_token` - The client's cancellation token, cancelled when the session drops.
+    /// * `subscription_permit` - The subscriber's [`SubscriptionOwnedPermit`], released when
+    ///   the session drops, or [`None`] when the client has no subscriber id.
+    ///
+    /// # Returns
+    ///
+    /// The session, with the disconnect reason `unknown` and no live signal sender.
     fn new(
         id: usize,
         subscriber_id: Option<String>,
@@ -823,16 +901,23 @@ impl ClientSession {
             id,
             subscriber_id,
             endpoint,
-            filter,
+            filter: Arc::new(filter),
             cancellation_token,
             disconnect_reason: "unknown",
             _subscription_permit: subscription_permit,
+            client_live_tx: None,
         }
     }
 
+    /// Replaces the client's filter, and moves the subscription metrics from the old filter to
+    /// the new one.
+    ///
+    /// # Arguments
+    ///
+    /// * `new_filter` - The client's new filter.
     fn set_filter(&mut self, new_filter: Filter) {
         metrics::update_subscriptions(&self.endpoint, Some(&self.filter), Some(&new_filter));
-        self.filter = new_filter;
+        self.filter = Arc::new(new_filter);
     }
 }
 
@@ -947,6 +1032,24 @@ impl interceptor::Interceptor for XTokenInterceptor {
     }
 }
 
+/// The Geyser gRPC service: what every `Subscribe` stream and unary call shares, with the
+/// limits and intervals of its [`ConfigGrpc`]. [`GrpcService::create`] builds it, serves it on
+/// every listener, and starts the loops that feed its clients.
+///
+/// # Examples
+///
+/// ```ignore
+/// let grpc_service_result = GrpcService::create(
+///     config_grpc,
+///     false,
+///     service_cancellation_token,
+///     task_tracker,
+///     file_watcher,
+///     messages_rx,
+/// )
+/// .await?;
+/// let snapshot_tx = grpc_service_result.snapshot_tx;
+/// ```
 #[derive(Clone)]
 pub struct GrpcService {
     config_snapshot_client_channel_capacity: usize,
@@ -970,6 +1073,9 @@ pub struct GrpcService {
     filter_name_size_limit: usize,
     filter_names_size_limit: usize,
     filter_names_cleanup_interval: Duration,
+    /// The shortest time between two filter changes posted for one client, from
+    /// [`ConfigGrpc::filter_apply_interval`].
+    filter_apply_interval: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1107,15 +1213,45 @@ fn load_server_config_from_tls_config(
     }
 }
 
+/// The senders [`GrpcService::create`] hands back to the plugin, whose callbacks feed them.
 pub struct GrpcServiceResult {
     pub snapshot_tx: Option<crossbeam_channel::Sender<Box<Message>>>,
     pub deshred_broadcast_tx: broadcast::Sender<DeshredBroadcastedMessage>,
     pub contact_info_tx: mpsc::UnboundedSender<contact_info::ContactInfoNotification>,
-    pub broadcast: SubscriberChannels,
     pub blocks_meta_tx: Option<mpsc::UnboundedSender<Message>>,
 }
 
 impl GrpcService {
+    /// Binds the configured listeners, spawns the owner loops and one server task per listener,
+    /// and hands back the senders the plugin feeds.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - The gRPC configuration.
+    /// * `is_reload` - Whether the validator is reloading the plugin. A reload takes no
+    ///   snapshot.
+    /// * `service_cancellation_token` - Cancelled to shut the service down.
+    /// * `task_tracker` - Tracks the loops, listeners and client tasks the service spawns.
+    /// * `file_watcher` - Reloads the TLS files of the [`listen`](ConfigGrpc::listen) entries
+    ///   whose [`GrpcTlsConfig`] sets `watch_file`.
+    /// * `messages_rx` - The plugin's messages, which geyser_loop reads.
+    ///
+    /// # Returns
+    ///
+    /// The [`GrpcServiceResult`]: the senders for snapshot accounts, deshred messages, contact
+    /// info and block metas.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a TCP or Unix listener cannot be bound, a stale Unix socket file cannot be
+    /// removed or a new one's mode set, a TLS certificate, key or cert dir cannot be loaded or
+    /// watched, or [`x_token`](ConfigGrpc::x_token) is not a valid header value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the legacy [`address`](ConfigGrpc::address) list is set and
+    /// [`tls_config`](ConfigGrpc::tls_config) names a certificate or key file that cannot be
+    /// read, or if a broadcast channel capacity in `config` is `0`.
     #[allow(clippy::type_complexity)]
     pub async fn create<St>(
         config: ConfigGrpc,
@@ -1301,11 +1437,18 @@ impl GrpcService {
         };
 
         let capacities = config.resolved_capacities();
-        let broadcast = SubscriberChannels::new(
-            capacities.processed_broadcast,
-            capacities.confirmed_broadcast,
-            capacities.finalized_broadcast,
-        );
+        let index_work_limits = IndexWorkLimits {
+            slice_interval: config.reverse_index_interval,
+            slice_budget: config.reverse_index_budget,
+            keys_per_step: INDEX_KEYS_PER_STEP,
+        };
+        let (broadcast, [geyser_loop_changes_rx, reconstruction_changes_rx]) =
+            SubscriberChannels::new(
+                capacities.processed_broadcast,
+                capacities.confirmed_broadcast,
+                capacities.finalized_broadcast,
+            )
+            .with_indexing(index_work_limits);
         // Deshred subscribers receive their own commitment-free stream.
         let (deshred_broadcast_tx, _) = broadcast::channel(config.channel_capacity);
         let (replay_first_available_slot, replay_stored_slots_tx, replay_stored_slots_rx) =
@@ -1365,6 +1508,7 @@ impl GrpcService {
             filter_name_size_limit: config.filter_name_size_limit,
             filter_names_size_limit: config.filter_names_size_limit,
             filter_names_cleanup_interval: config.filter_names_cleanup_interval,
+            filter_apply_interval: config.filter_apply_interval,
         })
         .max_decoding_message_size(max_decoding_message_size);
         for encoding in config.compression.accept {
@@ -1375,6 +1519,7 @@ impl GrpcService {
         }
 
         let (block_reconstruction_tx, block_reconstruction_rx) = mpsc::unbounded_channel();
+        let (relay_tx, relay_rx) = mpsc::unbounded_channel();
 
         // Warn if replay buffer is too small for auto-reconnect
         if config.replay_stored_slots < 150 {
@@ -1391,6 +1536,8 @@ impl GrpcService {
                 Self::block_reconstruction_loop(
                     BatchStreamUnboundedReceiver::new(block_reconstruction_rx),
                     broadcast,
+                    reconstruction_changes_rx,
+                    relay_tx,
                     replay_stored_slots_rx,
                     replay_first_available_slot,
                     config.replay_stored_slots,
@@ -1403,7 +1550,14 @@ impl GrpcService {
             let broadcast = broadcast.clone();
 
             task_tracker.spawn(async move {
-                Self::geyser_loop(messages_rx, broadcast, block_reconstruction_tx).await;
+                Self::geyser_loop(
+                    messages_rx,
+                    broadcast,
+                    geyser_loop_changes_rx,
+                    relay_rx,
+                    block_reconstruction_tx,
+                )
+                .await;
             });
         }
 
@@ -1482,448 +1636,195 @@ impl GrpcService {
             snapshot_tx,
             deshred_broadcast_tx,
             contact_info_tx,
-            broadcast,
             blocks_meta_tx,
         })
     }
 
-    /// Core message routing loop that reconstructs Solana blocks from raw Geyser plugin events
-    /// and fans them out to subscribers at the correct commitment levels.
+    /// Reads one Subscribe client's requests: answers its pings, and posts its filters to
+    /// [`GrpcService::client_loop`], at most one filter change per `filter_apply_interval`.
     ///
-    /// # Slot status semantics
+    /// Each request is compiled with [`Filter::new`] when it is handled, and a filter error goes
+    /// to the client as a [`Status::invalid_argument`] status. A ping is handled at once: its pong
+    /// goes on `stream_tx`, and it changes neither the waiting request nor the interval. Before
+    /// the first post, every request is handled at once, and one for which [`asks_for_nothing`]
+    /// holds is skipped after its compile, so it neither posts nor starts the interval. A pong or
+    /// a filter error waits for room in the Subscribe queue, and the task reads no request
+    /// meanwhile.
     ///
-    /// Slot messages come in two categories with different routing rules:
+    /// After the first post, a request read before `filter_apply_interval` has passed since the
+    /// last post waits, uncompiled, and a newer request replaces it. So a waiting request's filter
+    /// error comes when it would post, a replaced request is never compiled, and a failed compile
+    /// does not restart the interval. A later `from_slot` and a commitment change wait like any
+    /// change. The [`tokio::select!`] is biased, and reads requests before the waiting request's
+    /// timer: a request read once the interval has passed posts at once and drops the waiting one.
     ///
-    /// **Lifecycle statuses** (`FirstShredReceived`, `Completed`, `CreatedBank`, `Dead`):
-    /// Broadcast immediately at Processed, with the rest of the raw data. `FirstShredReceived`,
-    /// `Completed` and `Dead` name no bank: the plugin entry point also sends them to Confirmed
-    /// and Finalized as they land. A bank's `CreatedBank` goes out at Confirmed and Finalized
-    /// with the bank's content, when the bank reaches that level, and never as it lands there.
+    /// No change posts until `client_live_rx` resolves, which [`GrpcService::client_loop`] makes
+    /// happen where its live stream starts. During a snapshot or a replay,
+    /// [`GrpcService::client_loop`] reads no request: the snapshot or replay, and the backlog
+    /// after it, use the first request's filter. The newest change sent meanwhile posts once the
+    /// live stream starts, or when its interval ends if that is later, and its filter error comes
+    /// then. Pings are still answered, and no request is dropped.
     ///
-    /// **Commitment statuses** (`Processed`, `Confirmed`, `Finalized`):
-    /// Never broadcast directly when received from the plugin. They are fed into `BlockMachineStorage`
-    /// which holds them until the block is fully assembled. On each channel, a bank's statuses go
-    /// out only after that channel's copy of the bank's content, block and block meta, in the
-    /// order Processed, Confirmed, Finalized. No subscriber sees a commitment status before the
-    /// content it is about.
-    ///
-    /// # Block content delivery
-    ///
-    /// When a block becomes ready at commitment level C (`pop_ready_block`):
-    /// 1. If C is Confirmed or Finalized: the bank's `CreatedBank`, then `frozen_block.messages()`
-    ///    (the complete, deduplicated set of Account/Transaction/Entry messages for that slot) are
-    ///    sent at level C first. This is omitted at Processed because those messages were already
-    ///    delivered individually as they arrived.
-    /// 2. `Message::Block`, then the Alpenglow `Message::BlockFooter` if the bank has one, then
-    ///    `Message::BlockMeta` are sent at level C.
-    /// 3. The status for C goes to the lower levels, which already have the content. Level C
-    ///    gets every status up to C, in order: Processed, then Confirmed, then Finalized. Higher
-    ///    levels get them when the bank reaches them.
-    ///
-    /// This ordering guarantee — block content before `Message::Block` before the footer before
-    /// `Message::BlockMeta` before slot status — must be preserved so that subscribers always
-    /// observe a complete block before the commitment signal.
-    ///
-    /// # Account deduplication
-    ///
-    /// Within a slot, if multiple updates arrive for the same account pubkey, only the update with
-    /// the highest `write_version` is retained in the frozen block. This is handled internally by
-    /// `BlockMachineStorage` / `BankBuffer` and must not be bypassed.
-    ///
-    /// # Missing commitment level gap-filling
-    ///
-    /// If a higher commitment level arrives without a prior lower one (e.g. Finalized before
-    /// Confirmed), `BlockMachineStorage` synthesizes the missing levels in order
-    /// (Processed → Confirmed → Finalized). Each synthesized level causes a separate
-    /// `pop_ready_block` entry and a separate fan-out.
-    ///
-    /// # Ancestor slot propagation
-    ///
-    /// When a descendant slot reaches a commitment level, `BlockMachineStorage` retroactively
-    /// raises every ancestor slot (walked via its own tracked parent-slot chain) to at least
-    /// that same commitment level, emitting a synthesized update for any ancestor that hadn't
-    /// already reached it directly. It must not be short-circuited.
-    ///
-    /// # Batching and metrics
-    ///
-    /// Up to `PROCESSED_MESSAGES_MAX` messages are drained from `messages_rx` per iteration
-    /// to amortise channel overhead. Before each Processed broadcast, `encode_messages` pre-encodes
-    /// Account and Transaction payloads (stored in a `OnceLock` on the shared `Arc`) so that
-    /// per-client serialisation is avoided. `GEYSER_BATCH_SIZE` is observed for each Processed
-    /// broadcast.
-    ///
-    /// # Side channels
-    ///
-    /// - `blocks_meta_tx`: receives every `Slot` and `BlockMeta` message verbatim for external
-    ///   consumers that track block metadata independently of the main broadcast.
-    /// - `replay_stored_slots_rx`: services replay requests from newly-connected subscribers.
-    ///   `replay_first_available_slot` is updated after every batch to reflect the oldest slot
-    ///   still available in the replay buffer, and is exposed via `subscribe_first_available_slot`.
-    async fn geyser_loop<St>(
-        mut messages_rx: St,
-        broadcast: SubscriberChannels,
-        block_reconstruction_tx: mpsc::UnboundedSender<BlockReconstructionMessage>,
-    ) where
-        St: BatchStream<Item = Message> + Unpin + Send + 'static,
-    {
-        const MESSAGE_BATCH_SIZE: usize = 1024;
-        // let mut message_batch = Vec::with_capacity(MESSAGE_BATCH_SIZE);
-        // BlockMeta, BlockFooter and the Processed/Confirmed/Finalized slot statuses close the
-        // batch and go to block reconstruction only, which emits them once the block seals.
-        struct PartitionedBuffer {
-            message_batch: Vec<Message>,
-            seal_gated: Option<Message>,
-        }
-        impl Buffer<Message> for PartitionedBuffer {
-            fn accumulate(&mut self, item: Message) -> Result<(), Message> {
-                if self.message_batch.len() == self.message_batch.capacity() {
-                    return Err(item);
-                }
-                match &item {
-                    Message::BlockMeta(_) | Message::BlockFooter(_) => self.seal_gated = Some(item),
-                    Message::Slot(slot)
-                        if matches!(
-                            slot.status,
-                            SlotStatus::Processed | SlotStatus::Confirmed | SlotStatus::Finalized
-                        ) =>
-                    {
-                        self.seal_gated = Some(item)
-                    }
-                    _ => self.message_batch.push(item),
-                }
-                Ok(())
-            }
-
-            fn ready(&self) -> bool {
-                self.message_batch.len() < self.message_batch.capacity()
-                    && self.seal_gated.is_none()
-            }
-        }
-        let mut buffer = PartitionedBuffer {
-            message_batch: Vec::with_capacity(MESSAGE_BATCH_SIZE),
-            seal_gated: None,
-        };
-        loop {
-            let batch_size_maybe = messages_rx.next_batch(&mut buffer).await;
-            let Some(_) = batch_size_maybe else {
-                info!("Geyser loop: messages channel closed");
-                break;
-            };
-
-            if !buffer.message_batch.is_empty() {
-                metrics::message_queue_size_dec_by(buffer.message_batch.len() as i64);
-                let message_batch_arc = Arc::new(std::mem::take(&mut buffer.message_batch));
-                broadcast.send(CommitmentLevel::Processed, Arc::clone(&message_batch_arc));
-                buffer.message_batch = Vec::with_capacity(MESSAGE_BATCH_SIZE);
-                if block_reconstruction_tx
-                    .send(BlockReconstructionMessage::BroadcastBatch(
-                        message_batch_arc,
-                    ))
-                    .is_ok()
-                {
-                    metrics::block_reconstruction_queue_size_inc();
-                }
-            }
-
-            if let Some(message) = buffer.seal_gated.take() {
-                metrics::message_queue_size_dec();
-
-                if block_reconstruction_tx
-                    .send(BlockReconstructionMessage::SealGated(message))
-                    .is_ok()
-                {
-                    metrics::block_reconstruction_queue_size_inc();
-                }
-            }
-        }
-    }
-
-    async fn block_reconstruction_loop<St>(
-        mut messages_rx: St,
-        broadcast: SubscriberChannels,
-        replay_stored_slots_rx: Option<mpsc::Receiver<ReplayStoredSlotsRequest>>,
-        replay_first_available_slot: Option<Arc<AtomicU64>>,
-        replay_stored_slots: u64,
-    ) where
-        St: BatchStream<Item = BlockReconstructionMessage> + Unpin + Send + 'static,
-    {
-        let (_tx, rx) = mpsc::channel(1);
-        let mut replay_stored_slots_rx = replay_stored_slots_rx.unwrap_or(rx);
-
-        let mut block_machine = BlockMachineStorage::new(replay_stored_slots as usize);
-        let mut position = BroadcastPosition::default();
-
-        const BUFFERED_MESSAGES_CAPACITY: usize = 1024;
-        let mut buffered_messages = Vec::with_capacity(BUFFERED_MESSAGES_CAPACITY);
-        // A replay request taken from its channel, built once the queue reads empty again.
-        let mut pending_replay: Option<ReplayStoredSlotsRequest> = None;
-
-        loop {
-            // Biased, queue first: a replay is built only once the queue reads empty, so it holds
-            // every batch geyser_loop handed over before the request. Those went out live, maybe
-            // before the client subscribed; one left queued would be in neither stream.
-            //
-            // That read must come after the request was taken. The two arms are read one after
-            // the other, not at once: geyser_loop can hand over two batches, and the client
-            // subscribe and send its request, between an empty queue read and the request read.
-            // So the request arm only stores the request, and the replay is built in the next
-            // pass, after a fresh queue read.
-            //
-            // The queue also reads `Pending` when tokio's per-task budget runs out, with items
-            // still queued. The build arm is then `Pending` too: `consume_budget` is on the same
-            // budget, as is the request channel. Don't put an arm that is always ready after the
-            // queue arm, and don't drain with `now_or_never`.
-            tokio::select! {
-                biased;
-
-                maybe = messages_rx.next_batch(&mut buffered_messages) => {
-                    let Some(buffered_size) = maybe else {
-                        info!("Block reconstruction loop: messages channel closed");
-                        break;
-                    };
-
-                    metrics::block_reconstruction_queue_size_dec_by(buffered_size as i64);
-                    Self::take_in(&mut block_machine, &broadcast, &mut position, buffered_messages.drain(..));
-
-                    let min_replayable_slot = block_machine.min_replayable_slot();
-                    if let (Some(min_slot), Some(replay_first_available_slot)) = (min_replayable_slot, replay_first_available_slot.as_ref()) {
-                        replay_first_available_slot.store(min_slot, Ordering::Relaxed);
-                    }
-                },
-                // The queue read just above came after the request was taken.
-                _ = tokio::task::coop::consume_budget(), if pending_replay.is_some() => {
-                    let Some((commitment, replay_slot, tx)) = pending_replay.take() else {
-                        continue;
-                    };
-                    if let Some(slot) = block_machine.min_replayable_slot() {
-                        if replay_slot < slot {
-                            let _ = tx.send(ReplayedResponse::Lagged(slot));
-                            continue;
-                        }
-                    }
-                    let min_solana_commitment = match commitment {
-                        CommitmentLevel::Processed => solana_commitment_config::CommitmentLevel::Processed,
-                        CommitmentLevel::Confirmed => solana_commitment_config::CommitmentLevel::Confirmed,
-                        CommitmentLevel::Finalized => solana_commitment_config::CommitmentLevel::Finalized,
-                    };
-
-                    // Each slot has up to 9 entries: data batch split around CreatedBank, block, footer, block meta and 3 slot statuses.
-                    let mut replayed_messages = Vec::with_capacity(9 * replay_stored_slots as usize);
-                    let replayed_slot_iter = block_machine.replay_from_slot(replay_slot, min_solana_commitment);
-
-                    // We need only an estimated timestamp for the replayed slot messages, so we can use the same timestamp for all of them.
-                    let created_at = Timestamp::from(SystemTime::now());
-                    // The span of bank ids pushed, noted per bank so the client needs no pass over the messages.
-                    let mut bank_id_span: Option<BankSpan> = None;
-
-                    for replayed_slot in replayed_slot_iter {
-                        let bank_id = replayed_slot.frozen_block.bank_id();
-                        bank_id_span.get_or_insert(BankSpan::new(bank_id)).include(bank_id);
-
-                        // 1st Put data (account/txn/entries) with the bank's CreatedBank where it arrived live:
-                        // after the account writes made while the bank was constructed.
-                        let bank_messages = replayed_slot.frozen_block.messages();
-                        let created_bank_index = replayed_slot.frozen_block.created_bank_index();
-                        replayed_messages.push(ReplayResponseMessageType::Batch(Arc::clone(&bank_messages), 0..created_bank_index));
-                        replayed_messages.push(ReplayResponseMessageType::Single(Message::Slot(replayed_slot.frozen_block.created_bank())));
-                        replayed_messages.push(ReplayResponseMessageType::Batch(Arc::clone(&bank_messages), created_bank_index..bank_messages.len()));
-
-                        // A bank sealed but not yet out at processed: its block, block meta and
-                        // statuses go out live, when its Processed status arrives.
-                        if commitment == CommitmentLevel::Processed
-                            && !position.sent_at_processed.contains_key(&replayed_slot.frozen_block.bank_id())
-                        {
-                            continue;
-                        }
-
-                        // 2nd Put the reconstructed block, then the block summary — mirrors the
-                        // live broadcast path so `blocks` subscribers can resume via `from_slot`
-                        replayed_messages.push(ReplayResponseMessageType::Single(Message::Block(replayed_slot.frozen_block.get_message_block())));
-
-                        // 3rd Put block footer, which must come before the block summary
-                        if let Some(block_footer) = replayed_slot.frozen_block.get_block_footer() {
-                            replayed_messages.push(ReplayResponseMessageType::Single(Message::BlockFooter(block_footer)));
-                        }
-
-                        // 4th Put block summary
-                        replayed_messages.push(ReplayResponseMessageType::Single(Message::BlockMeta(replayed_slot.frozen_block.get_block_meta())));
-
-                        // 5th Put slot status
-                        for slot_update in replayed_slot.slot_status_messages.iter() {
-                            bank_id_span.get_or_insert(BankSpan::new(slot_update.bank_id)).include(slot_update.bank_id);
-                            let slot_message = Message::Slot(Arc::new(MessageSlot {
-                                slot: slot_update.slot,
-                                parent: slot_update.parent_slot,
-                                status: match slot_update.commitment {
-                                    solana_commitment_config::CommitmentLevel::Processed => SlotStatus::Processed,
-                                    solana_commitment_config::CommitmentLevel::Confirmed => SlotStatus::Confirmed,
-                                    solana_commitment_config::CommitmentLevel::Finalized => SlotStatus::Finalized,
-                                },
-                                dead_error: None,
-                                created_at,
-                                bank_id: Some(slot_update.bank_id),
-                            }));
-                            replayed_messages.push(ReplayResponseMessageType::Single(slot_message));
-                        }
-                    }
-
-                    // 6th At processed, the banks still open: what they sent so far. The rest comes live.
-                    if commitment == CommitmentLevel::Processed {
-                        let mut unsealed: Vec<_> = block_machine.unsealed_banks(replay_slot).collect();
-                        unsealed.sort_unstable_by_key(|(slot, bank_id, _)| (*slot, *bank_id));
-                        for (_, bank_id, messages) in unsealed {
-                            bank_id_span.get_or_insert(BankSpan::new(bank_id)).include(bank_id);
-                            replayed_messages.push(ReplayResponseMessageType::Batch(Arc::new(messages.to_vec()), 0..messages.len()));
-                        }
-                    }
-
-                    let _ = tx.send(ReplayedResponse::Messages(Replay {
-                        messages: replayed_messages,
-                        bank_id_span,
-                        cut: position.cut(commitment),
-                    }));
-                }
-                Some(request) = replay_stored_slots_rx.recv(), if pending_replay.is_none() => {
-                    pending_replay = Some(request);
-                }
-                else => {
-                    // No new messages and replay request channel closed, can only happen on shutdown
-                    info!("Block reconstruction loop: replay_stored_slots channel closed");
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Takes `messages` into `block_machine` and broadcasts the blocks they complete.
+    /// A half-close stops the reads, but a waiting request still posts, and `client_tx` stays
+    /// open until the cancellation. A read error posts its [`Disconnect`] and ends the task.
     ///
     /// # Arguments
     ///
-    /// * `block_machine` - The banks being reconstructed.
-    /// * `broadcast` - The commitment channels.
-    /// * `position` - Updated with what was taken in and sent.
-    /// * `messages` - What geyser_loop handed over.
-    fn take_in(
-        block_machine: &mut BlockMachineStorage,
-        broadcast: &SubscriberChannels,
-        position: &mut BroadcastPosition,
-        messages: impl Iterator<Item = BlockReconstructionMessage>,
+    /// * `subscribe_requests` - The client's request stream.
+    /// * `session_id` - The client's session id, for the logs.
+    /// * `subscriber_id` - The client's subscriber id, for the logs and the filter metrics.
+    /// * `config_filter_limits` - The [`FilterLimits`] every filter must meet.
+    /// * `filter_names` - The client's [`FilterNames`].
+    /// * `filter_apply_interval` - The shortest time between two posts, from
+    ///   [`ConfigGrpc::filter_apply_interval`].
+    /// * `stream_tx` - The client's Subscribe queue, for pongs and filter errors.
+    /// * `client_tx` - Posts each filter, with its request's `from_slot`, to
+    ///   [`GrpcService::client_loop`], and a [`Disconnect`] once the request stream fails.
+    /// * `client_live_rx` - Resolves when [`GrpcService::client_loop`] drops [`ClientSession`]'s
+    ///   live signal sender, where its live stream starts, or when the session ends.
+    /// * `cancellation_token` - Cancelled when the session ends or the server shuts down.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_requests(
+        mut subscribe_requests: impl Stream<Item = TonicResult<SubscribeRequest>> + Unpin,
+        session_id: usize,
+        subscriber_id: String,
+        config_filter_limits: Arc<FilterLimits>,
+        mut filter_names: FilterNames,
+        filter_apply_interval: Duration,
+        stream_tx: SubscribeSender,
+        client_tx: mpsc::UnboundedSender<ClientRequest<(Option<u64>, Filter)>>,
+        mut client_live_rx: oneshot::Receiver<()>,
+        cancellation_token: CancellationToken,
     ) {
-        const ALL_COMMITMENT_LEVELS: [CommitmentLevel; 3] = [
-            CommitmentLevel::Processed,
-            CommitmentLevel::Confirmed,
-            CommitmentLevel::Finalized,
-        ];
+        let mut forwarded_first = false;
+        let mut client_live = false;
+        let mut waiting_request: Option<SubscribeRequest> = None;
+        let mut next_change_at = Instant::now();
+        let mut reading_requests = true;
+        loop {
+            let subscribe_request = tokio::select! {
+                biased;
 
-        for messages in messages {
-            match messages {
-                BlockReconstructionMessage::BroadcastBatch(messages) => {
-                    for message in messages.iter() {
-                        if let Message::Slot(slot_message) = message {
-                            metrics::update_slot_plugin_status(
-                                slot_message.status,
-                                slot_message.slot,
-                            );
+                () = cancellation_token.cancelled() => {
+                    info!("client #{subscriber_id:?}/{session_id}: filter receiver cancelled");
+                    break;
+                }
+                _ = &mut client_live_rx, if !client_live => {
+                    client_live = true;
+                    continue;
+                }
+                request_read = subscribe_requests.next(), if reading_requests => match request_read {
+                    Some(Ok(subscribe_request)) => {
+                        if forwarded_first && subscribe_request.ping.is_none() {
+                            if !client_live || Instant::now() < next_change_at {
+                                waiting_request = Some(subscribe_request);
+                                continue;
+                            }
+                            waiting_request = None;
                         }
-
-                        block_machine.add(message.clone());
+                        subscribe_request
                     }
-                    for waiting in position.waiting_next_taken_in.drain(..) {
-                        let _ = waiting.send(Arc::clone(&messages));
+                    None => {
+                        // Client half-closed its send stream. Stop reading, but keep client_tx
+                        // alive so client_loop continues running.
+                        info!("client #{subscriber_id:?}/{session_id}: client closed send stream, waiting for cancellation");
+                        reading_requests = false;
+                        continue;
                     }
-                    // A replay cut: the last batch geyser_loop broadcast before handing it over.
-                    position.last_taken_in = Some(messages);
+                    Some(Err(error)) => {
+                        let disconnect = Disconnect::from_read_error(&error, "SubscribeRequest");
+                        if let Some(status) = &disconnect.status {
+                            info!("client #{subscriber_id:?}/{session_id}: {}", status.message());
+                        }
+                        let _ = client_tx.send(Err(disconnect));
+                        break;
+                    }
+                },
+                () = sleep_until(next_change_at), if client_live && waiting_request.is_some() => {
+                    let Some(subscribe_request) = waiting_request.take() else {
+                        continue;
+                    };
+                    subscribe_request
                 }
-                BlockReconstructionMessage::SealGated(message) => {
-                    // Never a cut: it was not broadcast, so it reaches no live receiver. What
-                    // block reconstruction makes of it, it broadcasts itself, under `last_sent`.
-                    if let Message::Slot(slot_message) = &message {
-                        metrics::update_slot_plugin_status(slot_message.status, slot_message.slot);
-                    }
+            };
+            filter_names.try_clean();
 
-                    block_machine.add(message);
+            if let Err(error) =
+                match Filter::new(&subscribe_request, &config_filter_limits, &mut filter_names) {
+                    Ok(filter) => {
+                        if let Some(msg) = filter.get_pong_msg() {
+                            if stream_tx.send(Ok(msg)).await.is_err() {
+                                error!("client #{subscriber_id:?}/{session_id}: stream closed");
+                                let _ = client_tx.send(Err(Disconnect::quiet("client_disconnect")));
+                                break;
+                            }
+                            continue;
+                        }
+                        // An SDK's subscribe() sends an empty request before the user's own, and
+                        // only the first request that asks for something can replay.
+                        if !forwarded_first && asks_for_nothing(&subscribe_request) {
+                            continue;
+                        }
+                        let complexity_score = filter.get_filter_stats();
+                        metrics::observe_filter_complexity(&subscriber_id, &complexity_score);
+                        let filter_post = Ok((subscribe_request.from_slot, filter));
+                        let post_result = match client_tx.send(filter_post) {
+                            Ok(()) => Ok(()),
+                            Err(error) => Err(error.to_string()),
+                        };
+                        forwarded_first = true;
+                        next_change_at = Instant::now() + filter_apply_interval;
+                        post_result
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            {
+                let err = Err(Status::invalid_argument(format!(
+                    "failed to create filter: {error}"
+                )));
+                if stream_tx.send(err).await.is_err() {
+                    let _ = client_tx.send(Err(Disconnect::quiet("client_disconnect")));
                 }
             }
-        }
-
-        while let Some((slot_update, frozen_block)) = block_machine.pop_ready_block() {
-            let commitment_level = match slot_update.commitment {
-                solana_commitment_config::CommitmentLevel::Processed => CommitmentLevel::Processed,
-                solana_commitment_config::CommitmentLevel::Confirmed => CommitmentLevel::Confirmed,
-                solana_commitment_config::CommitmentLevel::Finalized => CommitmentLevel::Finalized,
-            };
-            // At processed the bank's data, CreatedBank included, already went out as it arrived.
-            // At confirmed and finalized this is the first time the bank goes out on that
-            // channel: its CreatedBank, then its data.
-            if commitment_level != CommitmentLevel::Processed {
-                position.send(
-                    broadcast,
-                    commitment_level,
-                    Arc::new(vec![Message::Slot(frozen_block.created_bank())]),
-                );
-                position.send(broadcast, commitment_level, frozen_block.messages());
-            } else {
-                position
-                    .sent_at_processed
-                    .insert(frozen_block.bank_id(), slot_update.slot);
-            }
-
-            let mut block_messages = Vec::with_capacity(3);
-            block_messages.push(Message::Block(frozen_block.get_message_block()));
-            if let Some(block_footer) = frozen_block.get_block_footer() {
-                block_messages.push(Message::BlockFooter(block_footer));
-            }
-            block_messages.push(Message::BlockMeta(frozen_block.get_block_meta()));
-            position.send(broadcast, commitment_level, Arc::new(block_messages));
-
-            // A status goes out on a channel only after the bank's content went out on it. The
-            // lower channels have it already: they get just this status. This channel gets it
-            // now: it gets every status up to this one, in order. The higher channels get them
-            // when the bank reaches them.
-            let created_at = Timestamp::from(SystemTime::now());
-            let status = |status| {
-                Message::Slot(Arc::new(MessageSlot {
-                    slot: slot_update.slot,
-                    parent: slot_update.parent_slot,
-                    status,
-                    dead_error: None,
-                    created_at,
-                    bank_id: Some(slot_update.bank_id),
-                }))
-            };
-            let reached = ALL_COMMITMENT_LEVELS
-                .iter()
-                .position(|level| *level == commitment_level)
-                .expect("one of all commitment levels");
-            const ALL_COMMITMENT_STATUSES: [SlotStatus; 3] = [
-                SlotStatus::Processed,
-                SlotStatus::Confirmed,
-                SlotStatus::Finalized,
-            ];
-            let this_status = Arc::new(vec![status(ALL_COMMITMENT_STATUSES[reached])]);
-            for channel in &ALL_COMMITMENT_LEVELS[..reached] {
-                position.send(broadcast, *channel, Arc::clone(&this_status));
-            }
-            let statuses_so_far = if reached == 0 {
-                this_status
-            } else {
-                Arc::new(
-                    ALL_COMMITMENT_STATUSES[..=reached]
-                        .iter()
-                        .map(|level| status(*level))
-                        .collect(),
-                )
-            };
-            position.send(broadcast, commitment_level, statuses_so_far);
-        }
-
-        if let Some(min_slot) = block_machine.min_replayable_slot() {
-            position
-                .sent_at_processed
-                .retain(|_, slot| *slot >= min_slot);
         }
     }
 
+    /// Serves one Subscribe client: takes its requests, sends its snapshot or replay, then its
+    /// live updates, indexed or from the broadcast, until the client or the server ends.
+    ///
+    /// It reads no request during its snapshot or replay: those, and the backlog after a replay,
+    /// use the first request's filter. Where the live stream starts, it drops the session's live
+    /// signal sender, so [`GrpcService::read_requests`] posts the newest filter change sent
+    /// meanwhile, and the later ones. That change can reach the client after its first index
+    /// change, and then moves the indexed subscriber as any later change does.
+    ///
+    /// A client whose filter has index keys joins the index in two steps. It sends each step to
+    /// its level's owner at a read that finds its broadcast receiver and its requests empty, so a
+    /// queued filter change applies first:
+    ///
+    /// 1. An [`IndexChange::Prepare`]. The client keeps reading and filtering its receiver while
+    ///    the owner claims the indexed subscriber's keys.
+    /// 2. Once the owner answers, an [`IndexChange::Join`] with the receiver. The owner delivers
+    ///    what the receiver got since, then queues the client's updates straight into
+    ///    `stream_tx`. The client holds no receiver then, so it wakes only for a request or its
+    ///    cancellation token.
+    ///
+    /// [`ClientIndexing`] sends these steps, moves the indexed subscriber when a filter change
+    /// applies, and sends the last leave when the loop ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The client's session, which records the disconnect reason when it drops.
+    /// * `stream_tx` - The client's Subscribe queue.
+    /// * `client_rx` - The client's requests: each one's `from_slot` and filter, or the
+    ///   [`Disconnect`] once the client has gone.
+    /// * `snapshot_rx` - The startup snapshot to send first, or [`None`].
+    /// * `broadcast` - The broadcast channels, and the owners' index change senders.
+    /// * `replay_stored_slots_tx` - The replay requests to block reconstruction, or [`None`]
+    ///   when replay is off.
+    /// * `task_tracker` - Runs the tasks that send the client an error.
+    /// * `client_unresponsive_timeout` - How long the client can leave a replayed update
+    ///   unread.
     #[allow(clippy::too_many_arguments)]
     async fn client_loop(
         mut session: ClientSession,
@@ -1998,6 +1899,7 @@ impl GrpcService {
         }
 
         let mut commitment = session.filter.get_commitment_level();
+        let index_keys = broadcast.index_keys(&session.filter, None);
         let mut messages_rx = match from_slot {
             // A snapshot subscription does not replay.
             Some(from_slot) if !snapshot_requested => {
@@ -2028,10 +1930,12 @@ impl GrpcService {
                 let Some(messages_rx) = messages_rx else {
                     return;
                 };
-                messages_rx
+                Some(messages_rx)
             }
-            _ => broadcast.subscribe(commitment),
+            _ => Some(broadcast.subscribe(commitment)),
         };
+        session.client_live_tx = None;
+        let mut client_indexing = ClientIndexing::new(&session, &stream_tx, index_keys, &broadcast);
 
         'outer: loop {
             observe_subscriber_queue_size(
@@ -2039,6 +1943,7 @@ impl GrpcService {
                 stream_tx.current_weight() as u64,
                 "normal",
             );
+            client_indexing.send_join_step(&session, &mut messages_rx, &client_rx, commitment);
 
             tokio::select! {
                 _ = cancellation_token.cancelled() => {
@@ -2074,9 +1979,12 @@ impl GrpcService {
                             }
 
                             let commitment_new = session.filter.get_commitment_level();
+                            client_indexing
+                                .change_filter(&session, &mut messages_rx, commitment, commitment_new)
+                                .await;
                             if commitment_new != commitment {
                                 commitment = commitment_new;
-                                messages_rx = broadcast.subscribe(commitment);
+                                messages_rx = Some(broadcast.subscribe(commitment));
                             }
                         }
                         Err(disconnect) => {
@@ -2085,7 +1993,12 @@ impl GrpcService {
                         }
                     }
                 }
-                message = messages_rx.recv() => {
+                Some(ready_answer) = OptionFuture::from(client_indexing.ready_rx()) => {
+                    client_indexing.take_ready_answer(ready_answer);
+                }
+                Some(message) = OptionFuture::from(
+                    messages_rx.as_mut().map(broadcast::Receiver::recv),
+                ) => {
                     let messages = match message {
                         Ok(messages) => messages,
                         Err(broadcast::error::RecvError::Closed) => {
@@ -2127,6 +2040,7 @@ impl GrpcService {
                 }
             }
         }
+        client_indexing.end_session(session, messages_rx.is_none(), commitment);
     }
 
     /// Waits for the subscription's first request and applies its filter.
@@ -2641,9 +2555,34 @@ impl Geyser for GrpcService {
     type SubscribeDeshredStream = LoadAwareReceiver<TonicResult<FilteredUpdateDeshred>>;
     type SubscribeGossipStream = ReceiverStream<TonicResult<SubscribeUpdateGossip>>;
 
+    /// Opens a Subscribe stream: takes a subscription permit when the subscriber is known, then
+    /// spawns the client's ping task, its request task and its `client_loop`.
+    ///
+    /// The ping task sends a ping every 10 s, which also finds a client that has gone. It also
+    /// samples the client's queue size, since an indexed client's loop does not wake for each
+    /// update.
+    ///
+    /// The request task, `GrpcService::read_requests`, posts at most one filter change per
+    /// `filter_apply_interval`. It posts no change until `client_loop` drops the sender of a
+    /// oneshot channel, where the client's live stream starts.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The client's request stream. Its metadata can name the subscription
+    ///   (`x-subscription-id`), ask for the startup snapshot (`x-request-snapshot`) and name an
+    ///   endpoint (`x-endpoint`).
+    ///
+    /// # Returns
+    ///
+    /// The response stream, which reads the client's Subscribe queue.
+    ///
+    /// # Errors
+    ///
+    /// [`Status::resource_exhausted`] if the subscriber is at its enforced subscription limit,
+    /// and [`Status::unavailable`] if the server is shutting down.
     async fn subscribe(
         &self,
-        mut request: Request<Streaming<SubscribeRequest>>,
+        request: Request<Streaming<SubscribeRequest>>,
     ) -> TonicResult<Response<Self::SubscribeStream>> {
         incr_grpc_method_call_count("subscribe");
 
@@ -2707,6 +2646,7 @@ impl Geyser for GrpcService {
                         break;
                     }
                     _ = interval.tick() => {
+                        observe_subscriber_queue_size(ping_subscriber_id.as_deref().unwrap_or("UNKNOWN"), ping_stream_tx.current_weight() as u64, "normal");
                         let msg = FilteredUpdate::new_empty(FilteredUpdateOneof::ping());
                         log::info!("client #{ping_subscriber_id:?}/{id}: sending ping");
                         if ping_stream_tx.send(Ok(msg)).await.is_err() {
@@ -2739,87 +2679,34 @@ impl Geyser for GrpcService {
         let incoming_client_tx = client_tx;
         let incoming_cancellation_token = client_cancellation_token.child_token();
 
-        let mut filter_names = FilterNames::new(
+        let filter_names = FilterNames::new(
             self.filter_name_size_limit,
             self.filter_names_size_limit,
             self.filter_names_cleanup_interval,
         );
 
-        let subscriber_id2 = subscriber_id.clone();
-        self.task_tracker.spawn(async move {
-            let subscriber_id = subscriber_id2.unwrap_or("unknown".to_string());
-            let mut forwarded_first = false;
-            loop {
-                tokio::select! {
-                    _ = incoming_cancellation_token.cancelled() => {
-                        info!("client #{subscriber_id:?}/{id}: filter receiver cancelled");
-                        break;
-                    }
-                    message = request.get_mut().message() => match message {
-                        Ok(Some(request)) => {
-                            filter_names.try_clean();
+        let (client_live_tx, client_live_rx) = oneshot::channel();
+        self.task_tracker.spawn(Self::read_requests(
+            request.into_inner(),
+            id,
+            subscriber_id.clone().unwrap_or("unknown".to_string()),
+            config_filter_limits,
+            filter_names,
+            self.filter_apply_interval,
+            incoming_stream_tx,
+            incoming_client_tx,
+            client_live_rx,
+            incoming_cancellation_token,
+        ));
 
-                            if let Err(error) = match Filter::new(&request, &config_filter_limits, &mut filter_names) {
-                                Ok(filter) => {
-                                    if let Some(msg) = filter.get_pong_msg() {
-                                        if incoming_stream_tx.send(Ok(msg)).await.is_err() {
-                                            error!("client #{subscriber_id:?}/{id}: stream closed");
-                                            let _ = incoming_client_tx.send(Err(Disconnect::quiet("client_disconnect")));
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                    // An SDK's subscribe() sends an empty request before the user's own. It
-                                    // asks for nothing, so it must not take the first request's place, which
-                                    // alone can replay: wait for the first request that asks for something.
-                                    if !forwarded_first && asks_for_nothing(&request) {
-                                        continue;
-                                    }
-                                    forwarded_first = true;
-                                    let complexity_score = filter.get_filter_stats();
-                                    metrics::observe_filter_complexity(&subscriber_id, &complexity_score);
-                                    match incoming_client_tx.send(Ok((request.from_slot, filter))) {
-                                        Ok(()) => Ok(()),
-                                        Err(error) => Err(error.to_string()),
-                                    }
-                                },
-                                Err(error) => Err(error.to_string()),
-                            } {
-                                let err = Err(Status::invalid_argument(format!(
-                                    "failed to create filter: {error}"
-                                )));
-                                if incoming_stream_tx.send(err).await.is_err() {
-                                    let _ = incoming_client_tx.send(Err(Disconnect::quiet("client_disconnect")));
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                             // Client half-closed its send stream. Stop reading, but keep
-                             // incoming_client_tx alive so client_loop continues running.
-                            info!("client #{subscriber_id:?}/{id}: client closed send stream, waiting for cancellation");
-                            incoming_cancellation_token.cancelled().await;
-                            break;
-                        }
-                        Err(error) => {
-                            let disconnect = Disconnect::from_read_error(&error, "SubscribeRequest");
-                            if let Some(status) = &disconnect.status {
-                                info!("client #{subscriber_id:?}/{id}: {}", status.message());
-                            }
-                            let _ = incoming_client_tx.send(Err(disconnect));
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        let client_session = ClientSession::new(
+        let mut client_session = ClientSession::new(
             id,
             subscriber_id.clone(),
             endpoint.clone(),
             client_cancellation_token,
             subscription_permit,
         );
+        client_session.client_live_tx = Some(client_live_tx);
         self.task_tracker.spawn(Self::client_loop(
             client_session,
             stream_tx,
@@ -3196,6 +3083,8 @@ mod tests {
     use {
         super::*,
         crate::{
+            block_reconstruction::BlockReconstructionMessage,
+            geyser::RelayedItem,
             plugin::{
                 filter::{
                     encoder::TransactionEncoder,
@@ -3204,13 +3093,14 @@ mod tests {
                     name::{FilterName, FilterNames},
                     Filter, FilterAccountsDataSlice,
                 },
-                message::MessageTransaction,
+                message::{MessageSlot, MessageTransaction},
             },
             util::stream::load_aware_channel,
         },
+        prost_types::Timestamp,
         solana_pubkey::Pubkey,
         solana_signature::Signature,
-        std::time::Instant,
+        std::time::{Instant, SystemTime},
         yellowstone_grpc_proto::prelude::{
             SubscribeRequest, SubscribeRequestAccountsDataSlice, SubscribeRequestFilterBlocks,
             SubscribeRequestFilterSlots,
@@ -4246,7 +4136,7 @@ mod tests {
         use {
             super::{super::*, *},
             crate::{
-                block_reconstruction_v2::MUST_HAVE_SYSVAR_ACCOUNTS,
+                block_reconstruction::block_machine::MUST_HAVE_SYSVAR_ACCOUNTS,
                 plugin::message::MessageBlockMeta, stream::tokio::BatchStreamUnboundedReceiver,
             },
             solana_hash::Hash,
@@ -4332,7 +4222,10 @@ mod tests {
                 )]),
                 transactions: HashMap::from([(
                     "test".into(),
-                    SubscribeRequestFilterTransactions::default(),
+                    SubscribeRequestFilterTransactions {
+                        account_include: vec![Pubkey::default().to_string()],
+                        ..Default::default()
+                    },
                 )]),
                 commitment: Some(commitment as i32),
                 ..Default::default()
@@ -4418,14 +4311,19 @@ mod tests {
             let broadcast = SubscriberChannels::new(1024, 1024, 1024);
             let mut processed_rx = broadcast.subscribe(CommitmentLevel::Processed);
             let mut confirmed_rx = broadcast.subscribe(CommitmentLevel::Confirmed);
+            let (relay_tx, relay_rx) = mpsc::unbounded_channel();
             tokio::spawn(GrpcService::geyser_loop(
                 BatchStreamUnboundedReceiver::new(messages_rx),
                 broadcast.clone(),
+                mpsc::unbounded_channel().1,
+                relay_rx,
                 block_reconstruction_tx,
             ));
             tokio::spawn(GrpcService::block_reconstruction_loop(
                 BatchStreamUnboundedReceiver::new(block_reconstruction_rx),
                 broadcast.clone(),
+                mpsc::unbounded_channel().1,
+                relay_tx,
                 Some(replay_rx),
                 None,
                 100,
@@ -4526,6 +4424,7 @@ mod tests {
             let broadcast = SubscriberChannels::new(1, 1, 1);
             let (queue_tx, queue_rx) = mpsc::unbounded_channel();
             let (replay_tx, replay_rx) = mpsc::channel(1);
+            let (relay_tx, mut relay_rx) = mpsc::unbounded_channel();
 
             // Everything is queued before block reconstruction runs, then the request.
             let open = Arc::new(open_slot(PARTIAL_SLOT));
@@ -4550,7 +4449,7 @@ mod tests {
                     ])))
                     .unwrap();
             }
-            let (response_tx, response_rx) = oneshot::channel();
+            let (response_tx, _response_rx) = oneshot::channel();
             replay_tx
                 .send((CommitmentLevel::Processed, PARTIAL_SLOT, response_tx))
                 .await
@@ -4559,12 +4458,14 @@ mod tests {
             let handle = tokio::spawn(GrpcService::block_reconstruction_loop(
                 BatchStreamUnboundedReceiver::new(queue_rx),
                 broadcast,
+                mpsc::unbounded_channel().1,
+                relay_tx,
                 Some(replay_rx),
                 None,
                 150,
             ));
-            let Ok(ReplayedResponse::Messages(replay)) =
-                tokio::time::timeout(Duration::from_secs(5), response_rx)
+            let Some(RelayedItem::Answer(_, ReplayedResponse::Messages(replay))) =
+                tokio::time::timeout(Duration::from_secs(5), relay_rx.recv())
                     .await
                     .expect("no replay within 5s")
             else {
@@ -4631,7 +4532,8 @@ mod tests {
             let broadcast = SubscriberChannels::new(1024, 1024, 1024);
             let (queue_tx, queue_rx) = mpsc::unbounded_channel();
             let (replay_tx, replay_rx) = mpsc::channel(1);
-            let (response_tx, response_rx) = oneshot::channel();
+            let (response_tx, _response_rx) = oneshot::channel();
+            let (relay_tx, mut relay_rx) = mpsc::unbounded_channel();
 
             let between = {
                 let queue_tx = queue_tx.clone();
@@ -4655,13 +4557,15 @@ mod tests {
                     between: Some(Box::new(between)),
                 },
                 broadcast,
+                mpsc::unbounded_channel().1,
+                relay_tx,
                 Some(replay_rx),
                 None,
                 100,
             ));
 
-            let Ok(ReplayedResponse::Messages(replay)) =
-                tokio::time::timeout(Duration::from_secs(5), response_rx)
+            let Some(RelayedItem::Answer(_, ReplayedResponse::Messages(replay))) =
+                tokio::time::timeout(Duration::from_secs(5), relay_rx.recv())
                     .await
                     .expect("no replay within 5s")
             else {
@@ -4731,16 +4635,22 @@ mod tests {
             let (messages_tx, messages_rx) = mpsc::unbounded_channel();
             let (block_reconstruction_tx, block_reconstruction_rx) = mpsc::unbounded_channel();
             let (replay_tx, replay_rx) = mpsc::channel(1);
-            let broadcast = SubscriberChannels::new(1024, 1024, 1024);
+            let (broadcast, [geyser_loop_changes_rx, reconstruction_changes_rx]) =
+                SubscriberChannels::new(1024, 1024, 1024).with_indexing(IndexWorkLimits::default());
             let mut confirmed_rx = broadcast.subscribe(CommitmentLevel::Confirmed);
+            let (relay_tx, relay_rx) = mpsc::unbounded_channel();
             tokio::spawn(GrpcService::geyser_loop(
                 BatchStreamUnboundedReceiver::new(messages_rx),
                 broadcast.clone(),
+                geyser_loop_changes_rx,
+                relay_rx,
                 block_reconstruction_tx,
             ));
             tokio::spawn(GrpcService::block_reconstruction_loop(
                 BatchStreamUnboundedReceiver::new(block_reconstruction_rx),
                 broadcast.clone(),
+                reconstruction_changes_rx,
+                relay_tx,
                 Some(replay_rx),
                 None,
                 100,
@@ -4838,6 +4748,7 @@ mod tests {
                     (NEXT_SLOT, CREATED_AT)
                 ]
             );
+            assert_eq!(received.processed, [REPLAYED_SLOT, SEALED_SLOT, NEXT_SLOT]);
         }
 
         #[tokio::test]
@@ -4881,14 +4792,19 @@ mod tests {
             let (replay_tx, replay_rx) = mpsc::channel(1);
             let broadcast = SubscriberChannels::new(1024, 1024, 1024);
             let mut processed_rx = broadcast.subscribe(CommitmentLevel::Processed);
+            let (relay_tx, relay_rx) = mpsc::unbounded_channel();
             tokio::spawn(GrpcService::geyser_loop(
                 BatchStreamUnboundedReceiver::new(messages_rx),
                 broadcast.clone(),
+                mpsc::unbounded_channel().1,
+                relay_rx,
                 block_reconstruction_tx,
             ));
             tokio::spawn(GrpcService::block_reconstruction_loop(
                 BatchStreamUnboundedReceiver::new(block_reconstruction_rx),
                 broadcast.clone(),
+                mpsc::unbounded_channel().1,
+                relay_tx,
                 Some(replay_rx),
                 None,
                 100,
@@ -4982,14 +4898,19 @@ mod tests {
             let (replay_tx, replay_rx) = mpsc::channel(1);
             let broadcast = SubscriberChannels::new(1024, 1024, 1024);
             let mut processed_rx = broadcast.subscribe(CommitmentLevel::Processed);
+            let (relay_tx, relay_rx) = mpsc::unbounded_channel();
             tokio::spawn(GrpcService::geyser_loop(
                 BatchStreamUnboundedReceiver::new(messages_rx),
                 broadcast.clone(),
+                mpsc::unbounded_channel().1,
+                relay_rx,
                 block_reconstruction_tx,
             ));
             tokio::spawn(GrpcService::block_reconstruction_loop(
                 BatchStreamUnboundedReceiver::new(block_reconstruction_rx),
                 broadcast.clone(),
+                mpsc::unbounded_channel().1,
+                relay_tx,
                 Some(replay_rx),
                 None,
                 100,
@@ -5049,14 +4970,19 @@ mod tests {
             let (messages_tx, messages_rx) = mpsc::unbounded_channel();
             let (block_reconstruction_tx, block_reconstruction_rx) = mpsc::unbounded_channel();
             let broadcast = SubscriberChannels::new(1024, 1024, 1024);
+            let (relay_tx, relay_rx) = mpsc::unbounded_channel();
             tokio::spawn(GrpcService::geyser_loop(
                 BatchStreamUnboundedReceiver::new(messages_rx),
                 broadcast.clone(),
+                mpsc::unbounded_channel().1,
+                relay_rx,
                 block_reconstruction_tx,
             ));
             tokio::spawn(GrpcService::block_reconstruction_loop(
                 BatchStreamUnboundedReceiver::new(block_reconstruction_rx),
                 broadcast.clone(),
+                mpsc::unbounded_channel().1,
+                relay_tx,
                 None,
                 None,
                 100,
@@ -5106,7 +5032,7 @@ mod tests {
             client_tx.send(Ok((None, filter))).unwrap();
             settle().await;
 
-            // Another slot dies first, so a Dead leaking past processed would show up.
+            // Another slot dies first, so its Dead goes out before the bank.
             let mut messages = vec![
                 slot_message(PARTIAL_SLOT, SlotStatus::Dead),
                 slot_message(REPLAYED_SLOT, SlotStatus::FirstShredReceived),
@@ -5138,15 +5064,14 @@ mod tests {
         }
 
         /// At every commitment, a bank's content comes first, then its block meta, then its
-        /// statuses: Processed, Confirmed, Finalized. CreatedBank reaches every commitment.
-        /// geyser_loop broadcasts FirstShredReceived and Dead at processed only; the plugin entry
-        /// point, not driven here, sends them to confirmed and finalized.
+        /// statuses: Processed, Confirmed, Finalized. CreatedBank, FirstShredReceived and Dead
+        /// reach every commitment.
         ///
         /// ```text
         /// time ─────────────────────────────────────────────────────────────►
         /// processed:  Dead FirstShred CreatedBank tx entry meta  P  C  F
-        /// confirmed:                  CreatedBank tx entry meta  P  C  F
-        /// finalized:                  CreatedBank tx entry meta  P  C  F
+        /// confirmed:  Dead FirstShred CreatedBank tx entry meta  P  C  F
+        /// finalized:  Dead FirstShred CreatedBank tx entry meta  P  C  F
         /// ```
         #[tokio::test]
         async fn live_order_is_content_then_meta_then_statuses_at_every_commitment() {
@@ -5160,12 +5085,15 @@ mod tests {
                 "Finalized",
             ];
 
-            let processed = live_order(CommitmentLevelProto::Processed).await;
-            assert_eq!(processed[..2], ["Dead", "FirstShredReceived"]);
-            assert_eq!(processed[2..], bank);
-
-            assert_eq!(live_order(CommitmentLevelProto::Confirmed).await, bank);
-            assert_eq!(live_order(CommitmentLevelProto::Finalized).await, bank);
+            for proto_commitment in [
+                CommitmentLevelProto::Processed,
+                CommitmentLevelProto::Confirmed,
+                CommitmentLevelProto::Finalized,
+            ] {
+                let received_order = live_order(proto_commitment).await;
+                assert_eq!(received_order[..2], ["Dead", "FirstShredReceived"]);
+                assert_eq!(received_order[2..], bank);
+            }
         }
 
         /// A bank is sealed, but its Processed status has not arrived, when the replay is built.
@@ -5178,14 +5106,19 @@ mod tests {
             let (replay_tx, replay_rx) = mpsc::channel(1);
             let broadcast = SubscriberChannels::new(1024, 1024, 1024);
             let mut processed_rx = broadcast.subscribe(CommitmentLevel::Processed);
+            let (relay_tx, relay_rx) = mpsc::unbounded_channel();
             tokio::spawn(GrpcService::geyser_loop(
                 BatchStreamUnboundedReceiver::new(messages_rx),
                 broadcast.clone(),
+                mpsc::unbounded_channel().1,
+                relay_rx,
                 block_reconstruction_tx,
             ));
             tokio::spawn(GrpcService::block_reconstruction_loop(
                 BatchStreamUnboundedReceiver::new(block_reconstruction_rx),
                 broadcast.clone(),
+                mpsc::unbounded_channel().1,
+                relay_tx,
                 Some(replay_rx),
                 None,
                 100,
@@ -5252,11 +5185,11 @@ mod tests {
         }
     }
 
-    mod geyser_loop_routing {
+    mod geyser_loop_indexing {
         use {
             super::super::*,
             crate::{
-                block_reconstruction_v2::MUST_HAVE_SYSVAR_ACCOUNTS,
+                block_reconstruction::block_machine::MUST_HAVE_SYSVAR_ACCOUNTS,
                 plugin::{
                     convert_to,
                     filter::fixtures,
@@ -5265,6 +5198,7 @@ mod tests {
                         MessageSlot, SlotStatus,
                     },
                 },
+                reverse_index::{IndexWorkLimits, INDEX_KEYS_PER_STEP},
                 stream::tokio::BatchStreamUnboundedReceiver,
             },
             foldhash::{HashSet as FoldHashSet, HashSetExt as _},
@@ -5274,11 +5208,24 @@ mod tests {
             solana_pubkey::Pubkey,
             solana_signature::Signature,
             solana_transaction::{versioned::VersionedTransaction, Transaction},
-            std::{sync::Arc, time::SystemTime},
+            std::{
+                sync::Arc,
+                time::{Duration, SystemTime},
+            },
             tokio::sync::{broadcast, mpsc},
             yellowstone_grpc_proto::prelude::SubscribeUpdateBlockMeta,
         };
 
+        /// Index limits under which every slice is due at once and runs one index step of up to
+        /// [`INDEX_KEYS_PER_STEP`] keys, so each owner pass runs one step.
+        const STEP_EVERY_PASS_LIMITS: IndexWorkLimits = IndexWorkLimits {
+            slice_interval: Duration::ZERO,
+            slice_budget: Duration::ZERO,
+            keys_per_step: INDEX_KEYS_PER_STEP,
+        };
+
+        /// The geyser_loop and block reconstruction tasks, spawned with indexing on, and the
+        /// channels a test drives them through.
         struct Harness {
             messages_tx: mpsc::UnboundedSender<Message>,
             #[allow(dead_code)]
@@ -5293,12 +5240,41 @@ mod tests {
             spawn_loop_with_replay(None)
         }
 
+        /// Spawns geyser_loop and block reconstruction with indexing on, and an index slice at
+        /// the top of each pass while index work waits.
+        ///
+        /// # Arguments
+        ///
+        /// * `replay_rx` - Block reconstruction's replay requests, or [`None`] when replay is off.
+        ///
+        /// # Returns
+        ///
+        /// The [`Harness`] that drives the two loops.
         fn spawn_loop_with_replay(
             replay_rx: Option<mpsc::Receiver<ReplayStoredSlotsRequest>>,
         ) -> Harness {
+            spawn_loop_with(replay_rx, STEP_EVERY_PASS_LIMITS)
+        }
+
+        /// Spawns geyser_loop and block reconstruction with indexing on.
+        ///
+        /// # Arguments
+        ///
+        /// * `replay_rx` - Block reconstruction's replay requests, or [`None`] when replay is off.
+        /// * `index_work_limits` - How much index work each owner does, and how often.
+        ///
+        /// # Returns
+        ///
+        /// The [`Harness`] that drives the two loops.
+        fn spawn_loop_with(
+            replay_rx: Option<mpsc::Receiver<ReplayStoredSlotsRequest>>,
+            index_work_limits: IndexWorkLimits,
+        ) -> Harness {
             let (messages_tx, messages_rx) = mpsc::unbounded_channel();
             let (block_reconstruction_tx, block_reconstruction_rx) = mpsc::unbounded_channel();
-            let broadcast = SubscriberChannels::new(1024, 1024, 1024);
+            let (relay_tx, relay_rx) = mpsc::unbounded_channel();
+            let (broadcast, [geyser_loop_changes_rx, reconstruction_changes_rx]) =
+                SubscriberChannels::new(1024, 1024, 1024).with_indexing(index_work_limits);
             let broadcast_rx = broadcast.subscribe(CommitmentLevel::Processed);
             let (deshred_tx, deshred_rx) = broadcast::channel(1024);
             let messages_rx = BatchStreamUnboundedReceiver::new(messages_rx);
@@ -5307,12 +5283,16 @@ mod tests {
                 tokio::spawn(GrpcService::geyser_loop(
                     messages_rx,
                     broadcast,
+                    geyser_loop_changes_rx,
+                    relay_rx,
                     block_reconstruction_tx,
                 ))
             };
             let handle_reconstruction = tokio::spawn(GrpcService::block_reconstruction_loop(
                 BatchStreamUnboundedReceiver::new(block_reconstruction_rx),
-                broadcast,
+                broadcast.clone(),
+                reconstruction_changes_rx,
+                relay_tx,
                 replay_rx,
                 None,
                 100,
