@@ -4,6 +4,7 @@ use {
             ConstantSubscriptionRepository, HttpSubscriptionRepository, SubscriptionInfo,
             TrustedMetadataAuthenticator,
         },
+        bank_thread::{BankThread, BankThreadHandle},
         billing::{BillingMeteredManager, HttpBillingEventSink},
         block_reconstruction_v2::BlockMachineStorage,
         config::{AuthConfig, AuthKind, BillingConfig, ConfigGrpc, GrpcAddress, GrpcTlsConfig},
@@ -1113,6 +1114,8 @@ pub struct GrpcServiceResult {
     pub contact_info_tx: mpsc::UnboundedSender<contact_info::ContactInfoNotification>,
     pub broadcast: SubscriberChannels,
     pub blocks_meta_tx: Option<mpsc::UnboundedSender<Message>>,
+    /// Stops and joins the bank thread once the plugin's runtime has shut down.
+    pub bank_thread_handle: BankThreadHandle,
 }
 
 impl GrpcService {
@@ -1384,6 +1387,8 @@ impl GrpcService {
             );
         }
 
+        let (bank_thread, bank_thread_handle) =
+            BankThread::spawn().context("failed to spawn the bank thread")?;
         {
             let broadcast = broadcast.clone();
 
@@ -1394,6 +1399,7 @@ impl GrpcService {
                     replay_stored_slots_rx,
                     replay_first_available_slot,
                     config.replay_stored_slots,
+                    bank_thread,
                 )
                 .await;
             });
@@ -1484,6 +1490,7 @@ impl GrpcService {
             contact_info_tx,
             broadcast,
             blocks_meta_tx,
+            bank_thread_handle,
         })
     }
 
@@ -1644,6 +1651,7 @@ impl GrpcService {
         replay_stored_slots_rx: Option<mpsc::Receiver<ReplayStoredSlotsRequest>>,
         replay_first_available_slot: Option<Arc<AtomicU64>>,
         replay_stored_slots: u64,
+        bank_thread: BankThread,
     ) where
         St: BatchStream<Item = BlockReconstructionMessage> + Unpin + Send + 'static,
     {
@@ -1683,7 +1691,7 @@ impl GrpcService {
                     };
 
                     metrics::block_reconstruction_queue_size_dec_by(buffered_size as i64);
-                    Self::take_in(&mut block_machine, &broadcast, &mut position, buffered_messages.drain(..));
+                    Self::take_in(&mut block_machine, &broadcast, &bank_thread, &mut position, buffered_messages.drain(..));
 
                     let min_replayable_slot = block_machine.min_replayable_slot();
                     if let (Some(min_slot), Some(replay_first_available_slot)) = (min_replayable_slot, replay_first_available_slot.as_ref()) {
@@ -1795,17 +1803,21 @@ impl GrpcService {
         }
     }
 
-    /// Takes `messages` into `block_machine` and broadcasts the blocks they complete.
+    /// Takes `messages` into `block_machine` and broadcasts the blocks they complete. The
+    /// [`BankThread`] frees the banks of the slots evicted in the pass, since freeing a whole bank
+    /// takes milliseconds.
     ///
     /// # Arguments
     ///
     /// * `block_machine` - The banks being reconstructed.
     /// * `broadcast` - The commitment channels.
+    /// * `bank_thread` - Takes the banks of the slots evicted in the pass.
     /// * `position` - Updated with what was taken in and sent.
     /// * `messages` - What geyser_loop handed over.
     fn take_in(
         block_machine: &mut BlockMachineStorage,
         broadcast: &SubscriberChannels,
+        bank_thread: &BankThread,
         position: &mut BroadcastPosition,
         messages: impl Iterator<Item = BlockReconstructionMessage>,
     ) {
@@ -1916,6 +1928,7 @@ impl GrpcService {
             };
             position.send(broadcast, commitment_level, statuses_so_far);
         }
+        bank_thread.hand_over_banks(block_machine);
 
         if let Some(min_slot) = block_machine.min_replayable_slot() {
             position
@@ -3217,6 +3230,18 @@ mod tests {
         },
     };
 
+    /// A bank thread for a test's block reconstruction. Its handle is forgotten, so the thread
+    /// runs until the loop drops its sender and every queued chore is done.
+    ///
+    /// # Returns
+    ///
+    /// The bank thread.
+    fn spawn_test_bank_thread() -> BankThread {
+        let (bank_thread, bank_thread_handle) = BankThread::spawn().unwrap();
+        std::mem::forget(bank_thread_handle);
+        bank_thread
+    }
+
     /// The empty request an SDK's `subscribe()` sends, and requests that only set options,
     /// ask for nothing.
     #[test]
@@ -4429,6 +4454,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             let send = |messages: Vec<Message>| {
                 for message in messages {
@@ -4562,6 +4588,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 150,
+                spawn_test_bank_thread(),
             ));
             let Ok(ReplayedResponse::Messages(replay)) =
                 tokio::time::timeout(Duration::from_secs(5), response_rx)
@@ -4658,6 +4685,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
 
             let Ok(ReplayedResponse::Messages(replay)) =
@@ -4744,6 +4772,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             // Holds the client's replay request until released, as a busy block
             // reconstruction loop would.
@@ -4892,6 +4921,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             let send = |messages: Vec<Message>| {
                 for message in messages {
@@ -4993,6 +5023,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             let mut slot = open_slot(REPLAYED_SLOT);
             slot.push(transaction(REPLAYED_SLOT, 1));
@@ -5060,6 +5091,7 @@ mod tests {
                 None,
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             let (client_tx, client_rx) = mpsc::unbounded_channel();
             let (stream_tx, mut stream_rx) = load_aware_channel(1024, WeightScales::default());
@@ -5189,6 +5221,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             let send = |messages: Vec<Message>| {
                 for message in messages {
@@ -5254,7 +5287,7 @@ mod tests {
 
     mod geyser_loop_routing {
         use {
-            super::super::*,
+            super::{super::*, spawn_test_bank_thread},
             crate::{
                 block_reconstruction_v2::MUST_HAVE_SYSVAR_ACCOUNTS,
                 plugin::{
@@ -5316,6 +5349,7 @@ mod tests {
                 replay_rx,
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             Harness {
                 messages_tx,

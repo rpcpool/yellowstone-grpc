@@ -15,6 +15,7 @@ pub mod stream;
 pub mod util;
 pub mod version;
 pub use agave_geyser_plugin_interface as plugin_interface;
+pub mod bank_thread;
 mod block_reconstruction_v2;
 
 pub fn get_thread_name() -> String {
