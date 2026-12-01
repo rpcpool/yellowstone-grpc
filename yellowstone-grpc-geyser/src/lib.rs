@@ -1,10 +1,11 @@
 pub mod auth;
 pub mod billing;
-// pub mod block_reconstruction;
+pub mod block_reconstruction;
 pub mod cache_ext;
 pub mod config;
 pub mod contact_info;
 pub mod file_watcher;
+pub mod geyser;
 pub mod geyser_subscriber;
 pub mod grpc;
 pub mod metered;
@@ -15,7 +16,7 @@ pub mod stream;
 pub mod util;
 pub mod version;
 pub use agave_geyser_plugin_interface as plugin_interface;
-mod block_reconstruction_v2;
+pub mod reverse_index;
 
 pub fn get_thread_name() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};

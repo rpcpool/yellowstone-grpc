@@ -279,6 +279,15 @@ impl<'de> Deserialize<'de> for GrpcAddresses {
     }
 }
 
+/// The gRPC server's settings, the `grpc` section of the plugin config. A missing key takes its
+/// default, and an unknown key fails to load.
+///
+/// # Examples
+///
+/// ```ignore
+/// let config_grpc: ConfigGrpc = serde_json::from_str(r#"{"filter_apply_interval": "1s"}"#)?;
+/// assert_eq!(config_grpc.filter_apply_interval, Duration::from_secs(1));
+/// ```
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigGrpc {
@@ -374,6 +383,30 @@ pub struct ConfigGrpc {
         with = "humantime_serde"
     )]
     pub filter_names_cleanup_interval: Duration,
+    /// The shortest time between two filter changes applied for one client. A later change sent
+    /// sooner waits, and the newest waiting one applies. A change sent during a `from_slot`
+    /// replay or a startup snapshot also waits until it ends. The first request that asks for
+    /// something, and pings, apply at once. `0s` applies every change at once, or at the end of
+    /// the replay or snapshot it was sent during.
+    #[serde(
+        default = "ConfigGrpc::default_filter_apply_interval",
+        with = "humantime_serde"
+    )]
+    pub filter_apply_interval: Duration,
+    /// The shortest time between two slices of an owner's index work, which claims and releases
+    /// index keys for index changes. `0s` lets a slice run in every pass.
+    #[serde(
+        default = "ConfigGrpc::default_reverse_index_interval",
+        with = "humantime_serde"
+    )]
+    pub reverse_index_interval: Duration,
+    /// The longest one slice of index work runs, plus one step of 64 index keys. `0s` runs one
+    /// step per slice.
+    #[serde(
+        default = "ConfigGrpc::default_reverse_index_budget",
+        with = "humantime_serde"
+    )]
+    pub reverse_index_budget: Duration,
     /// Number of slots stored for re-broadcast (replay)
     #[serde(
         default = "ConfigGrpc::default_replay_stored_slots",
@@ -649,6 +682,33 @@ impl ConfigGrpc {
 
     const fn default_filter_names_cleanup_interval() -> Duration {
         Duration::from_secs(1)
+    }
+
+    /// The default [`ConfigGrpc::filter_apply_interval`].
+    ///
+    /// # Returns
+    ///
+    /// 5 s.
+    const fn default_filter_apply_interval() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    /// The default [`ConfigGrpc::reverse_index_interval`].
+    ///
+    /// # Returns
+    ///
+    /// 1 ms.
+    const fn default_reverse_index_interval() -> Duration {
+        Duration::from_millis(1)
+    }
+
+    /// The default [`ConfigGrpc::reverse_index_budget`].
+    ///
+    /// # Returns
+    ///
+    /// 100 µs.
+    const fn default_reverse_index_budget() -> Duration {
+        Duration::from_micros(100)
     }
 
     const fn default_replay_stored_slots() -> u64 {
