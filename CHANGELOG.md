@@ -10,6 +10,10 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+### Fixes
+
+- plugin: an unload no longer leaves the file watcher's thread and its inotify instance behind. Each unload leaked both, so after enough reloads a load failed with `failed to create file watcher`.
+
 ## 2026-11-27
 
 - yellowstone-grpc-geyser 17.0.3
