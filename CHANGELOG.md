@@ -10,6 +10,12 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+### Misc
+
+- plugin: an account filter with an `owner` list and a `memcmp` can be routed by its owners. The client checks the `memcmp` on each update its owners get, as it checks `datasize`. Before, such a filter kept its client on the broadcast.
+- plugin: a `from_slot` replay to a client whose filter has route keys visits only the messages of each sealed bank that those keys find, from a route key index that the `solGrpcBankDrop` thread builds once for each bank that seals while replay is on, so a replay costs what it sends instead of what it covers.
+- plugin: a replaying client spends tokio's cooperative budget as it replays: one unit for each replayed message that gives it an update, one for every 128 replayed messages that give it none, and one for every replayed message when its filter has no route keys. It yields after at most 128 updates or 16,384 messages without one, so many `from_slot` replays at once no longer hold every runtime worker, and a replay that scans banks without a route key index no longer holds one for the whole scan.
+
 # 2026-12-09
 
 - yellowstone-grpc-geyser 18.0.0

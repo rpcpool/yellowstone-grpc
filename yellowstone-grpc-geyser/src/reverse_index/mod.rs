@@ -61,15 +61,17 @@ use {
         util::stream::TrySendError,
     },
     foldhash::HashMap,
+    hashbrown::HashTable,
     key_claim_index::{KeyClaimIndex, MAX_SLOT_COUNT},
     prometheus::{IntCounter, IntGauge},
     solana_pubkey::Pubkey,
     std::{
         collections::VecDeque,
+        hash::BuildHasher,
         num::NonZeroUsize,
         panic::{catch_unwind, AssertUnwindSafe},
         pin::Pin,
-        sync::{Arc, OnceLock},
+        sync::{Arc, LazyLock, OnceLock},
         time::Duration,
     },
     tokio::{
@@ -491,7 +493,7 @@ enum IndexStep {
 ///
 /// An account carries its pubkey and its owner program. A transaction carries each of its account
 /// keys. Any other kind carries its kind's index key, except a [`Message::Block`] or a deshred
-/// message, which carry none. The live reversed index uses this list.
+/// message, which carry none. The live reversed index and [`BankKeyIndex`] use this one list.
 ///
 /// # Arguments
 ///
@@ -515,6 +517,142 @@ pub fn for_each_index_key(keyed_message: &Message, mut visit_index_key: impl FnM
         Message::BlockMeta(_) => visit_index_key(IndexKey::BlocksMeta),
         Message::BlockFooter(_) => visit_index_key(IndexKey::BlockFooter),
         Message::Block(_) | Message::DeshredTransaction(_) | Message::DeshredUpdateParent(_) => {}
+    }
+}
+
+/// The one hasher of every [`BankKeyIndex`] in the process, so a replay hashes its index
+/// keys once for all banks. Its seed is random, so chain data is unlikely to crowd one bucket.
+static BANK_KEY_INDEX_HASHER: LazyLock<foldhash::fast::RandomState> =
+    LazyLock::new(Default::default);
+
+/// Where the messages that carry each index key are in one sealed bank.
+///
+/// It holds hashes, not keys: two keys with one hash share their positions, so a probe can
+/// return a message that carries none of the probed keys, but never misses one that carries a
+/// probed key, and [`Filter::get_updates`] makes the exact match. It is built once per sealed
+/// bank, off the owners, and never changes.
+///
+/// # Examples
+///
+/// ```ignore
+/// let bank_key_index = BankKeyIndex::new(&bank_messages, &mut scratch_postings);
+/// let index_key_hashes: Vec<u64> =
+///     index_keys.iter().map(BankKeyIndex::index_key_hash).collect();
+/// bank_key_index.collect_candidate_positions(&index_key_hashes, &mut candidate_positions);
+/// for candidate_position in &candidate_positions {
+///     send(&bank_messages[*candidate_position as usize]);
+/// }
+/// ```
+pub struct BankKeyIndex {
+    /// One entry per index key hash, with its run in `message_positions`.
+    key_positions: HashTable<KeyPositions>,
+    /// The bank's message positions, grouped by index key hash, ascending in a group.
+    message_positions: Box<[u32]>,
+}
+
+/// One index key hash of a [`BankKeyIndex`], and where its positions are.
+struct KeyPositions {
+    /// The index key hash.
+    index_key_hash: u64,
+    /// The first of its positions in `message_positions`.
+    positions_start: u32,
+    /// One past its last position there.
+    positions_end: u32,
+}
+
+impl BankKeyIndex {
+    /// The hash a [`BankKeyIndex`] files `index_key` under, the same in every bank.
+    ///
+    /// # Arguments
+    ///
+    /// * `index_key` - The index key to hash.
+    ///
+    /// # Returns
+    ///
+    /// The key's hash, from the process's one bank index key hasher.
+    pub fn index_key_hash(index_key: &IndexKey) -> u64 {
+        BANK_KEY_INDEX_HASHER.hash_one(index_key)
+    }
+
+    /// Indexes the messages of one sealed bank under the index keys each one carries, as
+    /// [`for_each_index_key`] lists them.
+    ///
+    /// # Arguments
+    ///
+    /// * `bank_messages` - The bank's messages, in bank order.
+    /// * `scratch_postings` - Holds the `(index key hash, message position)` pairs while
+    ///   the index is built. Its contents are replaced, and the caller keeps it for the next bank.
+    ///
+    /// # Returns
+    ///
+    /// The index, with the positions of each index key hash ascending, each once.
+    pub fn new(bank_messages: &[Message], scratch_postings: &mut Vec<(u64, u32)>) -> Self {
+        scratch_postings.clear();
+        for (message_position, bank_message) in bank_messages.iter().enumerate() {
+            for_each_index_key(bank_message, |index_key| {
+                let index_key_hash = Self::index_key_hash(&index_key);
+                scratch_postings.push((index_key_hash, message_position as u32));
+            });
+        }
+        scratch_postings.sort_unstable();
+        scratch_postings.dedup();
+        let message_positions = scratch_postings
+            .iter()
+            .map(|(_, message_position)| *message_position)
+            .collect();
+        let same_index_key_hash = |first_posting: &(u64, u32), second_posting: &(u64, u32)| {
+            first_posting.0 == second_posting.0
+        };
+        let index_key_count = scratch_postings.chunk_by(same_index_key_hash).count();
+        let mut key_positions = HashTable::with_capacity(index_key_count);
+        let mut positions_start = 0;
+        for key_postings in scratch_postings.chunk_by(same_index_key_hash) {
+            let index_key_hash = key_postings[0].0;
+            let positions_end = positions_start + key_postings.len() as u32;
+            let indexed_key = KeyPositions {
+                index_key_hash,
+                positions_start,
+                positions_end,
+            };
+            key_positions.insert_unique(index_key_hash, indexed_key, |indexed_key| {
+                indexed_key.index_key_hash
+            });
+            positions_start = positions_end;
+        }
+        Self {
+            key_positions,
+            message_positions,
+        }
+    }
+
+    /// Collects the positions of the messages filed under any of `index_key_hashes`: every
+    /// message that carries one of the hashed index keys, and any message whose index key
+    /// shares a hash with one.
+    ///
+    /// # Arguments
+    ///
+    /// * `index_key_hashes` - The hashes of the index keys to look up, from
+    ///   [`BankKeyIndex::index_key_hash`].
+    /// * `candidate_positions` - Gets the positions, ascending and each once, in place of what
+    ///   it held. It keeps its capacity.
+    pub fn collect_candidate_positions(
+        &self,
+        index_key_hashes: &[u64],
+        candidate_positions: &mut Vec<u32>,
+    ) {
+        candidate_positions.clear();
+        for index_key_hash in index_key_hashes {
+            let indexed_key = self.key_positions.find(*index_key_hash, |indexed_key| {
+                indexed_key.index_key_hash == *index_key_hash
+            });
+            if let Some(indexed_key) = indexed_key {
+                let positions_run =
+                    indexed_key.positions_start as usize..indexed_key.positions_end as usize;
+                candidate_positions.extend_from_slice(&self.message_positions[positions_run]);
+            }
+        }
+        candidate_positions.sort_unstable();
+        candidate_positions.dedup();
     }
 }
 

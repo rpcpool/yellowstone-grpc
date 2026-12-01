@@ -8,6 +8,7 @@ use {
                 MessageEntry, MessageSlot, MessageTransaction, SlotStatus,
             },
         },
+        reverse_index::BankKeyIndex,
     },
     foldhash::{HashMap as FoldHashMap, HashMapExt},
     solana_clock::{BankId, Slot},
@@ -15,7 +16,7 @@ use {
     solana_pubkey::Pubkey,
     std::{
         collections::{btree_map::Range, BTreeMap, VecDeque},
-        sync::{Arc, LazyLock},
+        sync::{Arc, LazyLock, OnceLock},
     },
 };
 
@@ -293,6 +294,7 @@ impl BankBuffer {
             block_meta,
             block_footer: self.footer,
             pre_computed_message_block,
+            bank_key_index: OnceLock::new(),
         }
     }
 }
@@ -309,6 +311,8 @@ pub struct FrozenBank {
     block_meta: Arc<MessageBlockMeta>,
     block_footer: Option<Arc<MessageBlockFooter>>,
     pre_computed_message_block: Arc<MessageBlock>,
+    // Set once, by the bank thread: the key index of `original_messages`.
+    bank_key_index: OnceLock<Arc<BankKeyIndex>>,
 }
 
 impl FrozenBank {
@@ -356,6 +360,27 @@ impl FrozenBank {
 
     pub fn get_block_footer(&self) -> Option<Arc<MessageBlockFooter>> {
         self.block_footer.clone()
+    }
+
+    /// The bank key index of [`Self::messages`].
+    ///
+    /// # Returns
+    ///
+    /// The index, or [`None`] until [`Self::build_key_index`] has built it.
+    pub fn bank_key_index(&self) -> Option<Arc<BankKeyIndex>> {
+        self.bank_key_index.get().cloned()
+    }
+
+    /// Builds the bank key index of [`Self::messages`], unless it is built. The bank thread
+    /// runs it, since it passes over every message.
+    ///
+    /// # Arguments
+    ///
+    /// * `scratch_postings` - The buffer [`BankKeyIndex::new`] builds the index in, which
+    ///   the caller keeps for the next bank.
+    pub fn build_key_index(&self, scratch_postings: &mut Vec<(u64, u32)>) {
+        self.bank_key_index
+            .get_or_init(|| Arc::new(BankKeyIndex::new(&self.original_messages, scratch_postings)));
     }
 }
 
@@ -443,6 +468,9 @@ impl<'storage> Iterator for ReplayIter<'storage> {
 /// for evicted_slot_banks in storage.drain_evicted_banks() {
 ///     bank_thread.free_evicted_banks(evicted_slot_banks);
 /// }
+/// for sealed_bank in storage.drain_sealed_banks() {
+///     bank_thread.build_key_index(sealed_bank);
+/// }
 /// let replayed_slots = storage.replay_from_slot(from_slot, min_commitment);
 /// ```
 pub struct BlockMachineStorage {
@@ -494,6 +522,9 @@ pub struct BlockMachineStorage {
     /// [`replayed_slot`](BlockMachineStorage::replayed_slot), one list per slot, until
     /// [`BlockMachineStorage::drain_evicted_banks`] takes them.
     evicted_banks: Vec<Vec<Arc<FrozenBank>>>,
+    /// The banks sealed since the last [`BlockMachineStorage::drain_sealed_banks`], so the bank
+    /// thread can build their key indexes. Kept only while replay is on.
+    sealed_banks: Vec<Arc<FrozenBank>>,
     min_slot: Option<Slot>,
     // Highest slot number observed across any message so far, and the value it had at the
     // last stale-slot sweep -- together these throttle `sweep_stale_slots` to run only every
@@ -529,6 +560,7 @@ impl BlockMachineStorage {
             replayed_capacity,
             num_buffered_finalized_slot: 0,
             evicted_banks: Vec::new(),
+            sealed_banks: Vec::new(),
             min_slot: None,
             max_slot_seen: 0,
             last_stale_gc_at: 0,
@@ -958,7 +990,18 @@ impl BlockMachineStorage {
     /// the slot resolves. If this bank is (or becomes, via single-candidate inference) the
     /// resolved winner and the slot already has a known commitment floor -- e.g. inherited
     /// from a descendant before this bank even sealed -- its delivery is emitted now too.
+    /// While replay is on, the bank also waits in `sealed_banks` for
+    /// [`Self::drain_sealed_banks`], so its key index gets built.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The bank's slot.
+    /// * `bank_id` - The bank's id.
+    /// * `frozen` - The bank, just sealed.
     fn on_bank_sealed(&mut self, slot: Slot, bank_id: BankId, frozen: Arc<FrozenBank>) {
+        if self.replayed_capacity > 0 {
+            self.sealed_banks.push(Arc::clone(&frozen));
+        }
         self.min_slot = Some(self.min_slot.map_or(slot, |m| m.min(slot)));
         self.add_replay_candidate(slot, frozen);
         self.try_infer_sole_candidate_winner(slot);
@@ -1169,6 +1212,17 @@ impl BlockMachineStorage {
     /// The banks of each evicted slot, in eviction order. Empty if no slot was evicted.
     pub fn drain_evicted_banks(&mut self) -> std::vec::Drain<'_, Vec<Arc<FrozenBank>>> {
         self.evicted_banks.drain(..)
+    }
+
+    /// Takes the banks sealed since the last call, so the caller can have their key indexes
+    /// built off its own thread. The storage keeps the capacity of its list of sealed banks.
+    ///
+    /// # Returns
+    ///
+    /// The sealed banks, in seal order. Empty if no bank sealed, and always empty while replay
+    /// is off.
+    pub fn drain_sealed_banks(&mut self) -> std::vec::Drain<'_, Arc<FrozenBank>> {
+        self.sealed_banks.drain(..)
     }
 
     pub fn replay_from_slot(&self, slot: Slot, min_commitment: CommitmentLevel) -> ReplayIter<'_> {

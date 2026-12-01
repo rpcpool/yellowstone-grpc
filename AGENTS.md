@@ -120,6 +120,16 @@ A client joins the index only after its replay phase, so `ReplayPhase` always re
 receiver. An indexed client gets only what its index keys find: give a new filter kind index keys
 in `Filter::index_keys`, or have it return `None`.
 
+A replay relies on the same index keys. The bank thread (`BankThread`, named `solGrpcBankDrop`)
+builds a `BankKeyIndex` for each bank that seals while replay is on: the positions of the
+bank's messages under the hash of each key `for_each_index_key` lists for them. Block
+reconstruction puts the index in the bank's `SealedBank` replay items. A replaying client with
+index keys gets from such an item only the messages its keys find, in bank order. It still
+visits every other replayed message, and every message of a bank with no index yet, and
+`Filter::get_updates` still makes the exact match. Keep `for_each_index_key` the one list of
+the keys a message carries, for the live reversed index and the bank key index alike: a key
+either one misses loses that update.
+
 A client joins the index in two steps, after its replay phase. It sends `IndexChange::Prepare`
 and keeps reading and filtering its broadcast receiver while the owner claims the indexed
 subscriber's keys. When the owner answers, the client sends `IndexChange::Join` with the receiver.

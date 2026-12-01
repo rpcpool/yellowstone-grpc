@@ -422,8 +422,7 @@ impl Filter {
     ///
     /// Each part of the filter needs keys that every message it matches carries:
     ///
-    /// - an account filter: its `account` list without a cuckoo filter, else its `owner` list when
-    ///   it has no memcmp;
+    /// - an account filter: its `account` list without a cuckoo filter, else its `owner` list;
     /// - a transaction or transaction status filter without `token_accounts`: the smallest of
     ///   its `account_required` keys, else its `account_include` list without a cuckoo filter;
     /// - a slot, entry, block meta or block footer filter: its kind's key, and an entry filter
@@ -468,10 +467,6 @@ impl Filter {
         }
         let mut index_keys = Vec::new();
         for account_aggregate in self.accounts.aggregates() {
-            let has_memcmp = account_aggregate
-                .account_state
-                .as_ref()
-                .is_some_and(|account_state| !account_state.memcmp.is_empty());
             match (
                 &account_aggregate.accounts,
                 &account_aggregate.accounts_cuckoo,
@@ -481,7 +476,7 @@ impl Filter {
                     &mut index_keys,
                     account_pubkeys.iter().copied().map(IndexKey::Account),
                 )?,
-                (_, _, Some(owner_pubkeys)) if !has_memcmp => try_extend(
+                (_, _, Some(owner_pubkeys)) => try_extend(
                     &mut index_keys,
                     owner_pubkeys.iter().copied().map(IndexKey::Owner),
                 )?,

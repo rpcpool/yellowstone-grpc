@@ -256,7 +256,8 @@ impl GrpcService {
     /// * `replay_first_available_slot` - Set to the oldest replayable slot after each pass, or
     ///   [`None`] when replay is off.
     /// * `replay_stored_slots` - How many slots of sealed banks to keep for replay.
-    /// * `bank_thread` - Takes the banks of the slots evicted in each pass.
+    /// * `bank_thread` - Takes the banks of the slots evicted in each pass, and the banks sealed
+    ///   in it.
     #[allow(clippy::too_many_arguments)]
     pub async fn block_reconstruction_loop<St>(
         mut messages_rx: St,
@@ -354,9 +355,10 @@ impl GrpcService {
                         // after the account writes made while the bank was constructed.
                         let bank_messages = replayed_slot.frozen_block.messages();
                         let created_bank_index = replayed_slot.frozen_block.created_bank_index();
-                        replayed_messages.push(ReplayResponseMessageType::Batch(Arc::clone(&bank_messages), 0..created_bank_index));
+                        let bank_key_index = replayed_slot.frozen_block.bank_key_index();
+                        replayed_messages.push(ReplayResponseMessageType::SealedBank(Arc::clone(&bank_messages), 0..created_bank_index, bank_key_index.clone()));
                         replayed_messages.push(ReplayResponseMessageType::Single(Message::Slot(replayed_slot.frozen_block.created_bank())));
-                        replayed_messages.push(ReplayResponseMessageType::Batch(Arc::clone(&bank_messages), created_bank_index..bank_messages.len()));
+                        replayed_messages.push(ReplayResponseMessageType::SealedBank(Arc::clone(&bank_messages), created_bank_index..bank_messages.len(), bank_key_index));
 
                         // A bank sealed but not yet out at processed: its block, block meta and
                         // statuses go out live, when its Processed status arrives.
@@ -435,7 +437,8 @@ impl GrpcService {
 
     /// Takes `messages` into `block_machine` and sends the banks they complete, at each level
     /// they reach. The [`BankThread`] frees the banks of the slots evicted in the pass, since
-    /// freeing a whole bank takes milliseconds.
+    /// freeing a whole bank takes milliseconds, and builds the key indexes of the banks sealed in
+    /// it.
     ///
     /// The lifecycle statuses of a raw batch, except [`CreatedBank`](SlotStatus::CreatedBank), go
     /// to confirmed and finalized as they land. Every batch waits for the end of the pass. Then
@@ -452,7 +455,8 @@ impl GrpcService {
     /// * `block_machine` - The banks being reconstructed.
     /// * `owner_indexes` - Sends the confirmed and finalized batches.
     /// * `relay_tx` - The relay to geyser_loop.
-    /// * `bank_thread` - Takes the banks of the slots evicted in the pass.
+    /// * `bank_thread` - Takes the banks of the slots evicted in the pass, and the banks sealed
+    ///   in it.
     /// * `position` - Updated with what was taken in and sent.
     /// * `messages` - What geyser_loop handed over.
     ///
