@@ -20,6 +20,7 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 - plugin: each commitment level has one sender: the geyser loop at processed, and block reconstruction at confirmed and finalized. Block reconstruction hands its processed output to the geyser loop, and sends `FirstShredReceived`, `Completed` and `Dead` at confirmed and finalized. A commitment change can repeat or miss a slot status.
 - plugin: the ping task observes `yellowstone_grpc_geyser_subscriber_queue_size` every 10 s, because a routed client does not wake for each update.
+- plugin: block reconstruction frees the banks it evicts on a thread of its own, `solGrpcBankDrop`, instead of in its task. The thread takes the scheduling policy of the thread that loads the plugin. An unload stops it after its current chore and joins it once the runtime has shut down, so it never runs after the unload returns.
 - plugin: the route index has 4,096 shards that grow one at a time, so a growth no longer stops a sender for tens of milliseconds.
 - plugin: the geyser loop and block reconstruction index route keys in slices, when they have nothing else to do or once the work has waited ten intervals: at most one slice per `reverse_index_interval` (default `1ms`), each at most `reverse_index_budget` (default `100us`) plus one step of 64 keys. Each owner takes in at most 64 route changes per pass, and a leave or a disconnected client no longer removes its keys inline. Earlier builds reject the two keys.
 

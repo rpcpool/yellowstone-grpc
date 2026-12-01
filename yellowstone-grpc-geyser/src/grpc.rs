@@ -4,6 +4,7 @@ use {
             ConstantSubscriptionRepository, HttpSubscriptionRepository, SubscriptionInfo,
             TrustedMetadataAuthenticator,
         },
+        bank_thread::{BankThread, BankThreadHandle},
         billing::{BillingMeteredManager, HttpBillingEventSink},
         block_reconstruction_v2::BlockMachineStorage,
         config::{AuthConfig, AuthKind, BillingConfig, ConfigGrpc, GrpcAddress, GrpcTlsConfig},
@@ -1390,17 +1391,20 @@ fn load_server_config_from_tls_config(
     }
 }
 
-/// The senders [`GrpcService::create`] hands back to the plugin, whose callbacks feed them.
+/// The senders [`GrpcService::create`] hands back to the plugin, whose callbacks feed them, and
+/// the handle of the bank thread, which the plugin joins when it unloads.
 pub struct GrpcServiceResult {
     pub snapshot_tx: Option<crossbeam_channel::Sender<Box<Message>>>,
     pub deshred_broadcast_tx: broadcast::Sender<DeshredBroadcastedMessage>,
     pub contact_info_tx: mpsc::UnboundedSender<contact_info::ContactInfoNotification>,
     pub blocks_meta_tx: Option<mpsc::UnboundedSender<Message>>,
+    /// Stops and joins the bank thread once the plugin's runtime has shut down.
+    pub bank_thread_handle: BankThreadHandle,
 }
 
 impl GrpcService {
-    /// Binds the configured listeners, spawns the owner loops and one server task per listener,
-    /// and hands back the senders the plugin feeds.
+    /// Binds the configured listeners, spawns the owner loops, the thread that frees evicted
+    /// banks and one server task per listener, and hands back the senders the plugin feeds.
     ///
     /// # Arguments
     ///
@@ -1416,13 +1420,14 @@ impl GrpcService {
     /// # Returns
     ///
     /// The [`GrpcServiceResult`]: the senders for snapshot accounts, deshred messages, contact
-    /// info and block metas.
+    /// info and block metas, and the bank thread's handle.
     ///
     /// # Errors
     ///
     /// Fails if a TCP or Unix listener cannot be bound, a stale Unix socket file cannot be
     /// removed or a new one's mode set, a TLS certificate, key or cert dir cannot be loaded or
-    /// watched, or [`x_token`](ConfigGrpc::x_token) is not a valid header value.
+    /// watched, the thread that frees evicted banks cannot be spawned, or
+    /// [`x_token`](ConfigGrpc::x_token) is not a valid header value.
     ///
     /// # Panics
     ///
@@ -1706,6 +1711,8 @@ impl GrpcService {
             );
         }
 
+        let (bank_thread, bank_thread_handle) =
+            BankThread::spawn().context("failed to spawn the bank thread")?;
         {
             let broadcast = broadcast.clone();
 
@@ -1718,6 +1725,7 @@ impl GrpcService {
                     replay_stored_slots_rx,
                     replay_first_available_slot,
                     config.replay_stored_slots,
+                    bank_thread,
                 )
                 .await;
             });
@@ -1814,6 +1822,7 @@ impl GrpcService {
             deshred_broadcast_tx,
             contact_info_tx,
             blocks_meta_tx,
+            bank_thread_handle,
         })
     }
 
@@ -2028,6 +2037,9 @@ impl GrpcService {
     /// * `replay_first_available_slot` - Set to the oldest replayable slot after each pass, or
     ///   [`None`] when replay is off.
     /// * `replay_stored_slots` - How many slots of sealed banks to keep for replay.
+    /// * `bank_thread` - Frees the banks of the evicted slots on its own thread. The plugin joins
+    ///   that thread, never this loop.
+    #[allow(clippy::too_many_arguments)]
     async fn block_reconstruction_loop<St>(
         mut messages_rx: St,
         broadcast: SubscriberChannels,
@@ -2036,6 +2048,7 @@ impl GrpcService {
         replay_stored_slots_rx: Option<mpsc::Receiver<ReplayStoredSlotsRequest>>,
         replay_first_available_slot: Option<Arc<AtomicU64>>,
         replay_stored_slots: u64,
+        bank_thread: BankThread,
     ) where
         St: BatchStream<Item = BlockReconstructionMessage> + Unpin + Send + 'static,
     {
@@ -2079,7 +2092,7 @@ impl GrpcService {
                     };
 
                     metrics::block_reconstruction_queue_size_dec_by(buffered_size as i64);
-                    let relayed_at_pass_end = Self::take_in(&mut block_machine, &mut owner_indexes, &relay_tx, &mut position, buffered_messages.drain(..)).await;
+                    let relayed_at_pass_end = Self::take_in(&mut block_machine, &mut owner_indexes, &relay_tx, &bank_thread, &mut position, buffered_messages.drain(..)).await;
 
                     let min_replayable_slot = block_machine.min_replayable_slot();
                     if let (Some(min_slot), Some(replay_first_available_slot)) = (min_replayable_slot, replay_first_available_slot.as_ref()) {
@@ -2213,13 +2226,15 @@ impl GrpcService {
     /// worker's LIFO slot, where it waits for whatever the pass does after it. A pass that seals
     /// a bank at processed relays them first instead, and lets geyser_loop run with
     /// [`let_woken_task_run_first`] before its confirmed and finalized sends, so a block meta at
-    /// processed never waits for their delivery.
+    /// processed never waits for their delivery. The [`BankThread`] frees the banks of the slots
+    /// evicted in the pass, since freeing a whole bank takes milliseconds.
     ///
     /// # Arguments
     ///
     /// * `block_machine` - The banks being reconstructed.
     /// * `owner_indexes` - Sends the confirmed and finalized batches.
     /// * `relay_tx` - The relay to geyser_loop.
+    /// * `bank_thread` - Takes the banks of the slots evicted in the pass.
     /// * `position` - Updated with what was taken in and sent.
     /// * `messages` - What geyser_loop handed over.
     ///
@@ -2231,6 +2246,7 @@ impl GrpcService {
         block_machine: &mut BlockMachineStorage,
         owner_indexes: &mut OwnerIndexes,
         relay_tx: &mpsc::UnboundedSender<RelayedItem>,
+        bank_thread: &BankThread,
         position: &mut BroadcastPosition,
         messages: impl Iterator<Item = BlockReconstructionMessage>,
     ) -> bool {
@@ -2358,6 +2374,7 @@ impl GrpcService {
         for (commitment_level, held_batch) in position.held_batches.drain(..) {
             owner_indexes.send_batch(commitment_level, held_batch);
         }
+        bank_thread.hand_over_banks(block_machine);
 
         if let Some(min_slot) = block_machine.min_replayable_slot() {
             position
@@ -4584,6 +4601,18 @@ mod tests {
         }
     }
 
+    /// A bank thread for a test's block reconstruction. Its handle is forgotten, so the thread
+    /// runs until the loop drops its sender and every queued chore is done.
+    ///
+    /// # Returns
+    ///
+    /// The bank thread.
+    fn spawn_test_bank_thread() -> BankThread {
+        let (bank_thread, bank_thread_handle) = BankThread::spawn().unwrap();
+        std::mem::forget(bank_thread_handle);
+        bank_thread
+    }
+
     async fn expect_none(stream_rx: &mut LoadAwareReceiver<TonicResult<FilteredUpdate>>) {
         assert!(
             tokio::time::timeout(Duration::from_millis(50), stream_rx.recv())
@@ -5051,6 +5080,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             let send = |messages: Vec<Message>| {
                 for message in messages {
@@ -5187,6 +5217,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 150,
+                spawn_test_bank_thread(),
             ));
             let Some(RelayedItem::Answer(_, ReplayedResponse::Messages(replay))) =
                 tokio::time::timeout(Duration::from_secs(5), relay_rx.recv())
@@ -5286,6 +5317,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
 
             let Some(RelayedItem::Answer(_, ReplayedResponse::Messages(replay))) =
@@ -5378,6 +5410,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             // Holds the client's replay request until released, as a busy block
             // reconstruction loop would.
@@ -5532,6 +5565,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             let send = |messages: Vec<Message>| {
                 for message in messages {
@@ -5638,6 +5672,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             let mut slot = open_slot(REPLAYED_SLOT);
             slot.push(transaction(REPLAYED_SLOT, 1));
@@ -5710,6 +5745,7 @@ mod tests {
                 None,
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             let (client_tx, client_rx) = mpsc::unbounded_channel();
             let (stream_tx, mut stream_rx) = load_aware_channel(1024, WeightScales::default());
@@ -5846,6 +5882,7 @@ mod tests {
                 Some(replay_rx),
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             let send = |messages: Vec<Message>| {
                 for message in messages {
@@ -5911,7 +5948,7 @@ mod tests {
 
     mod geyser_loop_indexing {
         use {
-            super::super::*,
+            super::{super::*, spawn_test_bank_thread},
             crate::{
                 block_reconstruction_v2::MUST_HAVE_SYSVAR_ACCOUNTS,
                 plugin::{
@@ -6020,6 +6057,7 @@ mod tests {
                 replay_rx,
                 None,
                 100,
+                spawn_test_bank_thread(),
             ));
             Harness {
                 messages_tx,
