@@ -30,8 +30,9 @@ use {
         },
         ratelimit::{MethodRatelimiter, PrometheusRatelimitCallbacks},
         reverse_index::{
-            let_woken_task_run_first, ClientIndexing, IndexChange, IndexKey, IndexWorkLimits,
-            LeaveOnDrop, OwnerIndexes, ProcessedOwner, RelayedItem, INDEX_KEYS_PER_STEP,
+            let_woken_task_run_first, BankKeyIndex, ClientIndexing, IndexChange, IndexKey,
+            IndexWorkLimits, LeaveOnDrop, OwnerIndexes, ProcessedOwner, RelayedItem,
+            INDEX_KEYS_PER_STEP,
         },
         stream::{tokio::BatchStreamUnboundedReceiver, BatchStream, BatchStreamExt, Buffer},
         util::stream::{
@@ -593,6 +594,10 @@ pub enum ReplayResponseMessageType {
     Single(Message),
     /// The messages of `batch` in `range`, so part of a shared batch is replayed without a copy.
     Batch(Arc<Vec<Message>>, Range<usize>),
+    /// The messages of a sealed bank in `range`, all of them that bank's accounts,
+    /// transactions and entries, with the bank's [`BankKeyIndex`] once the bank thread
+    /// built it, so a client with index keys visits only the messages its keys find.
+    SealedBank(Arc<Vec<Message>>, Range<usize>, Option<Arc<BankKeyIndex>>),
 }
 
 impl<'a> IntoIterator for &'a ReplayResponseMessageType {
@@ -631,7 +636,8 @@ impl<'a> Iterator for ReplayResponseMessageIterator<'a> {
                     None
                 }
             }
-            ReplayResponseMessageType::Batch(batch, range) => {
+            ReplayResponseMessageType::Batch(batch, range)
+            | ReplayResponseMessageType::SealedBank(batch, range, _) => {
                 let index = range.start + self.current_index;
                 if index < range.end {
                     self.current_index += 1;
@@ -2037,8 +2043,8 @@ impl GrpcService {
     /// * `replay_first_available_slot` - Set to the oldest replayable slot after each pass, or
     ///   [`None`] when replay is off.
     /// * `replay_stored_slots` - How many slots of sealed banks to keep for replay.
-    /// * `bank_thread` - Frees the banks of the evicted slots on its own thread. The plugin joins
-    ///   that thread, never this loop.
+    /// * `bank_thread` - Frees the banks of the evicted slots and builds the key indexes of the
+    ///   sealed banks on its own thread. The plugin joins that thread, never this loop.
     #[allow(clippy::too_many_arguments)]
     async fn block_reconstruction_loop<St>(
         mut messages_rx: St,
@@ -2136,9 +2142,10 @@ impl GrpcService {
                         // after the account writes made while the bank was constructed.
                         let bank_messages = replayed_slot.frozen_block.messages();
                         let created_bank_index = replayed_slot.frozen_block.created_bank_index();
-                        replayed_messages.push(ReplayResponseMessageType::Batch(Arc::clone(&bank_messages), 0..created_bank_index));
+                        let bank_key_index = replayed_slot.frozen_block.bank_key_index();
+                        replayed_messages.push(ReplayResponseMessageType::SealedBank(Arc::clone(&bank_messages), 0..created_bank_index, bank_key_index.clone()));
                         replayed_messages.push(ReplayResponseMessageType::Single(Message::Slot(replayed_slot.frozen_block.created_bank())));
-                        replayed_messages.push(ReplayResponseMessageType::Batch(Arc::clone(&bank_messages), created_bank_index..bank_messages.len()));
+                        replayed_messages.push(ReplayResponseMessageType::SealedBank(Arc::clone(&bank_messages), created_bank_index..bank_messages.len(), bank_key_index));
 
                         // A bank sealed but not yet out at processed: its block, block meta and
                         // statuses go out live, when its Processed status arrives.
@@ -2227,14 +2234,16 @@ impl GrpcService {
     /// a bank at processed relays them first instead, and lets geyser_loop run with
     /// [`let_woken_task_run_first`] before its confirmed and finalized sends, so a block meta at
     /// processed never waits for their delivery. The [`BankThread`] frees the banks of the slots
-    /// evicted in the pass, since freeing a whole bank takes milliseconds.
+    /// evicted in the pass, since freeing a whole bank takes milliseconds, and builds the key
+    /// indexes of the banks sealed in it.
     ///
     /// # Arguments
     ///
     /// * `block_machine` - The banks being reconstructed.
     /// * `owner_indexes` - Sends the confirmed and finalized batches.
     /// * `relay_tx` - The relay to geyser_loop.
-    /// * `bank_thread` - Takes the banks of the slots evicted in the pass.
+    /// * `bank_thread` - Takes the banks of the slots evicted in the pass, and the banks sealed
+    ///   in it.
     /// * `position` - Updated with what was taken in and sent.
     /// * `messages` - What geyser_loop handed over.
     ///
@@ -2653,6 +2662,7 @@ impl GrpcService {
                     &broadcast,
                     replay_stored_slots_tx.as_ref(),
                     commitment,
+                    index_keys.as_deref(),
                     from_slot,
                     &task_tracker,
                     client_unresponsive_timeout,
@@ -2828,9 +2838,27 @@ impl GrpcService {
         }
     }
 
+    /// How many replayed messages that give a client with index keys no update spend one unit of
+    /// tokio's cooperative budget in [`GrpcService::client_loop_replay`]. A poll of 128 units
+    /// then scans at most 16,384 such messages.
+    #[allow(rustdoc::private_intra_doc_links)]
+    pub const REPLAYED_MESSAGES_WITHOUT_UPDATE_PER_BUDGET_UNIT: u64 = 128;
+
     /// Sends the replay from `from_slot` and the live backlog that follows it, filtered, with
     /// backpressure, and returns the live receiver positioned after them.
     /// On failure, records why on `session` and tells the client.
+    ///
+    /// A send that finds room in `stream_tx` does not yield. So the loop spends one unit of
+    /// tokio's cooperative budget with [`consume_budget`](tokio::task::coop::consume_budget) for
+    /// each message it takes from the [`ReplayPhase`] that gives the client an update, and one for
+    /// every [`GrpcService::REPLAYED_MESSAGES_WITHOUT_UPDATE_PER_BUDGET_UNIT`] messages that give
+    /// it none. A client without index keys spends one for every message it takes, since its
+    /// replay visits every stored message. With tokio's budget of 128 units per poll, a replay to
+    /// a client that keeps up yields after at most 128 updates or 16,384 messages without one,
+    /// always between two messages, and the runtime runs other tasks meanwhile, such as
+    /// [`GrpcService::geyser_loop`] and [`GrpcService::block_reconstruction_loop`]. So a scan of
+    /// banks with no bank key index yields too, while a replay that sends few updates over the
+    /// open banks and a short backlog still ends in one poll.
     ///
     /// # Arguments
     ///
@@ -2840,6 +2868,8 @@ impl GrpcService {
     /// * `replay_stored_slots_tx` - Requests to block reconstruction, or [`None`] when replay
     ///   is off.
     /// * `commitment` - The commitment of the replay and of the live stream.
+    /// * `index_keys` - The client's index keys, or [`None`]. With them, each sealed bank with a
+    ///   [`BankKeyIndex`] hands out only the messages they find.
     /// * `from_slot` - The first slot to replay.
     /// * `task_tracker` - Runs the tasks that send the client an error.
     /// * `client_unresponsive_timeout` - How long the client can leave a replayed update
@@ -2855,6 +2885,7 @@ impl GrpcService {
         broadcast: &SubscriberChannels,
         replay_stored_slots_tx: Option<&mpsc::Sender<ReplayStoredSlotsRequest>>,
         commitment: CommitmentLevel,
+        index_keys: Option<&[IndexKey]>,
         from_slot: Slot,
         task_tracker: &TaskTracker,
         client_unresponsive_timeout: Option<Duration>,
@@ -2929,7 +2960,7 @@ impl GrpcService {
                 session.disconnect_reason = "client_broadcast_lag";
             }
         };
-        let mut phase = match ReplayPhase::new(messages_rx, commitment, replay) {
+        let mut phase = match ReplayPhase::new(messages_rx, commitment, replay, index_keys) {
             Ok(phase) => phase,
             Err(error) => {
                 broadcast_failed(session, error);
@@ -2938,6 +2969,7 @@ impl GrpcService {
         };
 
         // The replay, the missed batch and the backlog, all sent with backpressure.
+        let mut replayed_messages_without_update: u64 = 0;
         loop {
             let message = match phase.next().await {
                 Ok(Some(message)) => message,
@@ -2947,7 +2979,15 @@ impl GrpcService {
                     return None;
                 }
             };
-            for filtered_message in session.filter.get_updates(&message, Some(commitment)) {
+            let filtered_updates = session.filter.get_updates(&message, Some(commitment));
+            let spends_budget_unit = if index_keys.is_none() || !filtered_updates.is_empty() {
+                true
+            } else {
+                replayed_messages_without_update += 1;
+                replayed_messages_without_update
+                    .is_multiple_of(Self::REPLAYED_MESSAGES_WITHOUT_UPDATE_PER_BUDGET_UNIT)
+            };
+            for filtered_message in filtered_updates {
                 let send = stream_tx.send(Ok(filtered_message));
                 let sent = match client_unresponsive_timeout {
                     Some(timeout) => tokio::time::timeout(timeout, send).await,
@@ -2972,6 +3012,9 @@ impl GrpcService {
                         return None;
                     }
                 }
+            }
+            if spends_budget_unit {
+                tokio::task::coop::consume_budget().await;
             }
         }
         Some(phase.into_receiver())

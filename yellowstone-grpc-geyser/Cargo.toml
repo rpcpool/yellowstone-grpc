@@ -32,6 +32,7 @@ clap = { workspace = true, features = ["derive"] }
 crossbeam-channel = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
+hashbrown = { workspace = true }
 hostname = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }

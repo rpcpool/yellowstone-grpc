@@ -54,6 +54,7 @@ use {
     crate::{
         grpc::{BroadcastedMessage, Replay, ReplayResponseMessageType},
         plugin::message::{CommitmentLevel, Message, SlotStatus},
+        reverse_index::{BankKeyIndex, IndexKey},
     },
     solana_clock::BankId,
     std::{collections::VecDeque, ops::Range, sync::Arc, vec},
@@ -161,7 +162,8 @@ impl BankSpan {
 /// It owns the replay, its [`ReplayCut`] and the live receiver, and hands out, in order,
 /// everything the client needs before its live stream:
 ///
-/// 1. the replay's messages;
+/// 1. the replay's messages: for a client with index keys, only those of each indexed sealed
+///    bank that its keys find;
 /// 2. the raw batch that fell between the replay and the receiver, if one did;
 /// 3. the batches queued on the receiver up to the cut, less what the replay already sent.
 ///
@@ -172,7 +174,7 @@ impl BankSpan {
 /// # Examples
 ///
 /// ```ignore
-/// let mut phase = ReplayPhase::new(rx, commitment, replay)?;
+/// let mut phase = ReplayPhase::new(rx, commitment, replay, index_keys.as_deref())?;
 /// while let Some(message) = phase.next().await? {
 ///     send_with_backpressure(message).await?;
 /// }
@@ -201,10 +203,16 @@ pub struct ReplayPhase {
 
 /// A replay's messages, in order, one at a time.
 ///
+/// For a client with index keys, a sealed bank item with a [`BankKeyIndex`] hands out
+/// only the messages the keys find, in bank order. The bank's first item probes the whole bank
+/// once with [`BankKeyIndex::collect_candidate_positions`], and each item hands out the
+/// candidates in its range, so the bank's other item reuses that probe. Every other item hands
+/// out all its messages.
+///
 /// # Examples
 ///
 /// ```ignore
-/// let mut replay = ReplayMessages::new(messages);
+/// let mut replay = ReplayMessages::new(messages, index_keys);
 /// while let Some(message) = replay.next() {
 ///     send(message);
 /// }
@@ -214,6 +222,16 @@ struct ReplayMessages {
     items: vec::IntoIter<ReplayResponseMessageType>,
     /// The batch being handed out, and the indexes of its messages still to go.
     batch: Option<(Arc<Vec<Message>>, Range<usize>)>,
+    /// The client's index keys, hashed once with [`BankKeyIndex::index_key_hash`], or
+    /// [`None`] without index keys.
+    index_key_hashes: Option<Box<[u64]>>,
+    /// The candidates of the last probed bank, ascending.
+    candidate_positions: Vec<u32>,
+    /// The index those candidates came from.
+    probed_bank_key_index: Option<Arc<BankKeyIndex>>,
+    /// The sealed bank part being handed out, and the indexes into `candidate_positions` still
+    /// to go.
+    candidate_batch: Option<(Arc<Vec<Message>>, Range<usize>)>,
 }
 
 impl ReplayMessages {
@@ -222,15 +240,65 @@ impl ReplayMessages {
     /// # Arguments
     ///
     /// * `items` - The replay, as block reconstruction built it.
+    /// * `index_keys` - The client's index keys, or [`None`], which hands out every message of
+    ///   `items`.
     ///
     /// # Returns
     ///
     /// The iterator over the messages of `items`.
-    fn new(items: Vec<ReplayResponseMessageType>) -> Self {
+    fn new(items: Vec<ReplayResponseMessageType>, index_keys: Option<&[IndexKey]>) -> Self {
+        let index_key_hashes = index_keys.map(|client_index_keys| {
+            client_index_keys
+                .iter()
+                .map(BankKeyIndex::index_key_hash)
+                .collect()
+        });
         Self {
             items: items.into_iter(),
             batch: None,
+            index_key_hashes,
+            candidate_positions: Vec::new(),
+            probed_bank_key_index: None,
+            candidate_batch: None,
         }
+    }
+
+    /// Starts handing out one part of a sealed bank: the candidates in `bank_range` when the
+    /// client has index keys and the bank an index, and every message in it otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// * `bank_messages` - The sealed bank's messages.
+    /// * `bank_range` - The part of `bank_messages` the item holds.
+    /// * `bank_key_index` - The bank's index, or [`None`] if the bank thread has not built it.
+    fn start_sealed_bank_part(
+        &mut self,
+        bank_messages: Arc<Vec<Message>>,
+        bank_range: Range<usize>,
+        bank_key_index: Option<Arc<BankKeyIndex>>,
+    ) {
+        let (Some(index_key_hashes), Some(bank_key_index)) =
+            (&self.index_key_hashes, bank_key_index)
+        else {
+            self.batch = Some((bank_messages, bank_range));
+            return;
+        };
+        let bank_probed = self
+            .probed_bank_key_index
+            .as_ref()
+            .is_some_and(|probed_index| Arc::ptr_eq(probed_index, &bank_key_index));
+        if !bank_probed {
+            bank_key_index
+                .collect_candidate_positions(index_key_hashes, &mut self.candidate_positions);
+            self.probed_bank_key_index = Some(bank_key_index);
+        }
+        let candidates_before = |range_edge: usize| {
+            self.candidate_positions
+                .partition_point(|candidate_position| (*candidate_position as usize) < range_edge)
+        };
+        let candidate_range =
+            candidates_before(bank_range.start)..candidates_before(bank_range.end);
+        self.candidate_batch = Some((bank_messages, candidate_range));
     }
 }
 
@@ -245,9 +313,21 @@ impl Iterator for ReplayMessages {
                 }
                 self.batch = None;
             }
+            if let Some((bank_messages, candidate_range)) = &mut self.candidate_batch {
+                if let Some(candidate_index) = candidate_range.next() {
+                    let message_position = self.candidate_positions[candidate_index] as usize;
+                    return Some(bank_messages[message_position].clone());
+                }
+                self.candidate_batch = None;
+            }
             match self.items.next()? {
                 ReplayResponseMessageType::Single(message) => return Some(message),
                 ReplayResponseMessageType::Batch(batch, range) => self.batch = Some((batch, range)),
+                ReplayResponseMessageType::SealedBank(
+                    bank_messages,
+                    bank_range,
+                    bank_key_index,
+                ) => self.start_sealed_bank_part(bank_messages, bank_range, bank_key_index),
             }
         }
     }
@@ -364,6 +444,8 @@ impl ReplayPhase {
     /// * `rx` - The live receiver, subscribed before the replay request.
     /// * `commitment` - The commitment of `rx` and of the replay.
     /// * `replay` - The replay, and where block reconstruction stood when it built it.
+    /// * `index_keys` - The client's index keys, or [`None`]. With them, each sealed bank with a
+    ///   [`BankKeyIndex`] hands out only the messages they find.
     ///
     /// # Returns
     ///
@@ -376,6 +458,7 @@ impl ReplayPhase {
         mut rx: broadcast::Receiver<BroadcastedMessage>,
         commitment: CommitmentLevel,
         replay: Replay,
+        index_keys: Option<&[IndexKey]>,
     ) -> Result<Self, RecvError> {
         let Replay {
             messages,
@@ -396,7 +479,7 @@ impl ReplayPhase {
             rx,
             commitment,
             sent: ReplaySent::new(&messages),
-            replay: ReplayMessages::new(messages),
+            replay: ReplayMessages::new(messages, index_keys),
             queued,
             batch: None,
             last_taken_in,
@@ -550,8 +633,9 @@ fn is_reconstruction_batch(batch: &[Message]) -> bool {
 }
 
 impl ReplaySent {
-    /// Records what `replay` sent, in two passes: the first sizes the table from the span of
-    /// bank ids, the second records each bank's parts.
+    /// Records what `replay` sent, in two passes over its items: the first sizes the table from
+    /// the span of bank ids, the second records each bank's parts. A sealed bank's range counts
+    /// once, by its first message.
     ///
     /// # Arguments
     ///
@@ -561,11 +645,13 @@ impl ReplaySent {
     ///
     /// The table, empty if no replayed message names a bank.
     fn new(replay: &[ReplayResponseMessageType]) -> Self {
-        let replayed = || replay.iter().flatten().filter_map(bank_part);
-        let Some((min, max)) = replayed().fold(None, |span, (bank_id, _)| match span {
-            None => Some((bank_id, bank_id)),
-            Some((min, max)) => Some((BankId::min(min, bank_id), BankId::max(max, bank_id))),
-        }) else {
+        let mut replayed_bank_span: Option<BankSpan> = None;
+        for_each_replayed_bank_part(replay, |bank_id, _| {
+            replayed_bank_span
+                .get_or_insert(BankSpan::new(bank_id))
+                .include(bank_id);
+        });
+        let Some(BankSpan { min, max }) = replayed_bank_span else {
             return Self::default();
         };
         let len = (max - min + 1).next_power_of_two();
@@ -573,13 +659,13 @@ impl ReplaySent {
             entries: vec![SentBank::default(); len as usize],
             mask: len - 1,
         };
-        for (bank_id, part) in replayed() {
+        for_each_replayed_bank_part(replay, |bank_id, part| {
             let index = sent.index(bank_id);
             let entry = &mut sent.entries[index];
             debug_assert!(entry.sent.is_empty() || entry.bank_id == bank_id);
             entry.bank_id = bank_id;
             entry.sent.insert(part);
-        }
+        });
         sent
     }
 
@@ -611,6 +697,35 @@ impl ReplaySent {
     /// `bank_id & mask`.
     const fn index(&self, bank_id: BankId) -> usize {
         (bank_id & self.mask) as usize
+    }
+}
+
+/// Calls `visit_bank_part` with the bank and part of each message `replay_items` holds, but once
+/// for the range of a sealed bank.
+///
+/// # Arguments
+///
+/// * `replay_items` - The replay's items.
+/// * `visit_bank_part` - Gets the bank and part, from [`bank_part`], of each message of a
+///   [`ReplayResponseMessageType::Single`] or [`ReplayResponseMessageType::Batch`] item, and of
+///   the first message of each non-empty [`ReplayResponseMessageType::SealedBank`] range.
+fn for_each_replayed_bank_part(
+    replay_items: &[ReplayResponseMessageType],
+    mut visit_bank_part: impl FnMut(BankId, BankPart),
+) {
+    for replay_item in replay_items {
+        // Every message of a sealed bank is that bank's Data, so its first one stands for the
+        // range.
+        let visited_message_count = match replay_item {
+            ReplayResponseMessageType::SealedBank(..) => 1,
+            ReplayResponseMessageType::Single(_) | ReplayResponseMessageType::Batch(..) => {
+                usize::MAX
+            }
+        };
+        let visited_messages = replay_item.into_iter().take(visited_message_count);
+        for (bank_id, replayed_part) in visited_messages.filter_map(bank_part) {
+            visit_bank_part(bank_id, replayed_part);
+        }
     }
 }
 
@@ -729,6 +844,7 @@ mod tests {
                 bank_id_span,
                 cut,
             },
+            None,
         )
     }
 
@@ -737,6 +853,9 @@ mod tests {
         messages
             .into_iter()
             .map(|message| match message {
+                Message::Account(message_account) => {
+                    format!("account {}", message_account.account.pubkey)
+                }
                 Message::Entry(entry) => format!("entry {}", entry.bank_id),
                 Message::Block(block) => format!("block {}", block.meta.bank_id),
                 Message::Slot(slot) => format!("{:?} {}", slot.status, slot.slot),
@@ -1114,7 +1233,7 @@ mod tests {
             messages,
             cut: no_cut(),
         };
-        let mut phase = ReplayPhase::new(rx, CommitmentLevel::Processed, replay).unwrap();
+        let mut phase = ReplayPhase::new(rx, CommitmentLevel::Processed, replay, None).unwrap();
 
         assert_eq!(
             catch_up(&mut phase).await,
@@ -1244,12 +1363,13 @@ mod tests {
     #[test]
     fn replay_messages_go_out_in_order() {
         let bank = Arc::new(vec![entry(1), entry(2), entry(3), entry(4)]);
-        let replay = ReplayMessages::new(vec![
+        let replay_items = vec![
             ReplayResponseMessageType::Batch(Arc::clone(&bank), 0..1),
             ReplayResponseMessageType::Single(status(1, SlotStatus::CreatedBank)),
             ReplayResponseMessageType::Batch(Arc::clone(&bank), 1..3),
             ReplayResponseMessageType::Single(block(1)),
-        ]);
+        ];
+        let replay = ReplayMessages::new(replay_items, None);
         assert_eq!(
             names(&replay.collect::<Vec<_>>()),
             ["entry 1", "CreatedBank 1", "entry 2", "entry 3", "block 1"]
@@ -1260,19 +1380,20 @@ mod tests {
     #[test]
     fn replay_messages_skip_empty_and_out_of_bounds_ranges() {
         let bank = Arc::new(vec![entry(1), entry(2)]);
-        let replay = ReplayMessages::new(vec![
+        let replay_items = vec![
             ReplayResponseMessageType::Batch(Arc::clone(&bank), 0..0),
             ReplayResponseMessageType::Single(block(1)),
             ReplayResponseMessageType::Batch(Arc::clone(&bank), 1..5),
             ReplayResponseMessageType::Batch(bank, 2..2),
-        ]);
+        ];
+        let replay = ReplayMessages::new(replay_items, None);
         assert_eq!(names(&replay.collect::<Vec<_>>()), ["block 1", "entry 2"]);
     }
 
     /// An empty replay has nothing to hand out.
     #[test]
     fn replay_messages_of_an_empty_replay_is_empty() {
-        assert!(ReplayMessages::new(vec![]).next().is_none());
+        assert!(ReplayMessages::new(vec![], None).next().is_none());
     }
 
     /// A span starts at one bank and widens both ways, whatever order the banks come in.

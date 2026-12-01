@@ -1,4 +1,5 @@
-//! The thread that frees the banks block reconstruction evicts.
+//! The thread that frees the banks block reconstruction evicts, and builds the key index of
+//! each bank that seals.
 
 #[cfg(doc)]
 use crate::{grpc::GrpcService, plugin::entry::Plugin};
@@ -8,21 +9,25 @@ use {
 };
 
 /// How many chores can wait for the [`BankThread`]. Past that, block reconstruction frees an
-/// evicted slot's banks itself.
+/// evicted slot's banks itself, and a sealed bank stays unindexed.
 pub const BANK_CHORES_CAPACITY: usize = 128;
 
 /// A chore block reconstruction hands to the [`BankThread`].
 pub enum BankChore {
+    /// Build the key index of a bank that just sealed.
+    BuildKeyIndex(Arc<FrozenBank>),
     /// Free the banks of one evicted slot.
     FreeEvictedBanks(Vec<Arc<FrozenBank>>),
 }
 
 /// Block reconstruction's side of the thread that frees the banks block reconstruction evicts,
-/// since freeing a whole bank takes milliseconds.
+/// since freeing a whole bank takes milliseconds, and builds the key index of each bank that
+/// seals while replay is on.
 ///
 /// Block reconstruction hands it each chore through a bounded channel whose slots are allocated
 /// up front, so a hand-over makes no allocator call. When the channel is full, or the thread has
-/// stopped, block reconstruction frees an evicted slot's banks itself. Dropping it only closes
+/// stopped, block reconstruction frees an evicted slot's banks itself, and a sealed bank stays
+/// unindexed: a replay visits every message of a bank without an index. Dropping it only closes
 /// the channel: the [`BankThreadHandle`] stops and joins the thread.
 ///
 /// # Examples
@@ -81,6 +86,7 @@ impl BankThread {
         let chore_thread = std::thread::Builder::new()
             .name("solGrpcBankDrop".to_owned())
             .spawn(move || {
+                let mut scratch_postings = Vec::new();
                 loop {
                     crossbeam_channel::select_biased! {
                         recv(thread_stop_rx) -> _ => break,
@@ -95,6 +101,9 @@ impl BankThread {
                                 break;
                             }
                             match bank_chore {
+                                BankChore::BuildKeyIndex(sealed_bank) => {
+                                    sealed_bank.build_key_index(&mut scratch_postings)
+                                }
                                 BankChore::FreeEvictedBanks(evicted_slot_banks) => {
                                     drop(evicted_slot_banks)
                                 }
@@ -102,7 +111,7 @@ impl BankThread {
                         }
                     }
                 }
-                // Frees the banks of the chores still queued.
+                // Frees the banks of the chores still queued, and builds no index.
                 bank_chores_rx.try_iter().for_each(drop);
             })?;
         let bank_thread_handle = BankThreadHandle {
@@ -125,8 +134,21 @@ impl BankThread {
             .try_send(BankChore::FreeEvictedBanks(evicted_slot_banks));
     }
 
-    /// Hands the thread the banks of each slot `block_machine` evicted since the last hand-over,
-    /// with [`BankThread::free_evicted_banks`].
+    /// Hands a bank that just sealed to the thread, which builds its bank key index. When the
+    /// channel is full or the thread has stopped, the bank stays unindexed.
+    ///
+    /// # Arguments
+    ///
+    /// * `sealed_bank` - The bank to index.
+    pub fn build_key_index(&self, sealed_bank: Arc<FrozenBank>) {
+        let _ = self
+            .bank_chores_tx
+            .try_send(BankChore::BuildKeyIndex(sealed_bank));
+    }
+
+    /// Hands the thread the banks of each slot `block_machine` evicted, with
+    /// [`BankThread::free_evicted_banks`], then each bank it sealed, with
+    /// [`BankThread::build_key_index`], since the last hand-over.
     ///
     /// # Arguments
     ///
@@ -135,6 +157,9 @@ impl BankThread {
     pub fn hand_over_banks(&self, block_machine: &mut BlockMachineStorage) {
         for evicted_slot_banks in block_machine.drain_evicted_banks() {
             self.free_evicted_banks(evicted_slot_banks);
+        }
+        for sealed_bank in block_machine.drain_sealed_banks() {
+            self.build_key_index(sealed_bank);
         }
     }
 }
