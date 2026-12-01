@@ -16,6 +16,7 @@ pub mod stream;
 pub mod util;
 pub mod version;
 pub use agave_geyser_plugin_interface as plugin_interface;
+pub mod bank_thread;
 pub mod reverse_index;
 
 pub fn get_thread_name() -> String {

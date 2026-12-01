@@ -1,5 +1,6 @@
 use {
     crate::{
+        bank_thread::BankThreadHandle,
         config::Config,
         contact_info::ContactInfoNotification,
         file_watcher::FileWatcher,
@@ -65,6 +66,8 @@ pub struct PluginInner {
     plugin_cancellation_token: CancellationToken,
     plugin_task_tracker: TaskTracker,
     file_watcher: Arc<FileWatcher>,
+    /// Stops and joins the bank thread once the runtime has shut down.
+    bank_thread_handle: BankThreadHandle,
 }
 
 impl PluginInner {
@@ -239,6 +242,7 @@ impl GeyserPlugin for Plugin {
             plugin_cancellation_token,
             plugin_task_tracker,
             file_watcher,
+            bank_thread_handle: grpc_service_result.bank_thread_handle,
         });
 
         Ok(())
@@ -266,6 +270,8 @@ impl GeyserPlugin for Plugin {
             );
             inner.runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
             log::info!("tokio runtime shut down in {:?}", now.elapsed());
+            // Off the runtime's workers, and bounded even if a task outlived the shutdown.
+            inner.bank_thread_handle.stop_and_join();
             log::info!("plugin shutdown complete");
         }
     }
