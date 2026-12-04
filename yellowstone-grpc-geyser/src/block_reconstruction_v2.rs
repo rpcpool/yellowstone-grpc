@@ -80,6 +80,14 @@ const fn commitment_rank(level: CommitmentLevel) -> u8 {
     }
 }
 
+const fn commitment_slot_status(level: CommitmentLevel) -> SlotStatus {
+    match level {
+        CommitmentLevel::Processed => SlotStatus::Processed,
+        CommitmentLevel::Confirmed => SlotStatus::Confirmed,
+        CommitmentLevel::Finalized => SlotStatus::Finalized,
+    }
+}
+
 const MINIMUM_FINALIZED_SLOT_TO_BUFFER: usize = 10;
 
 // How many slots' worth of lag before genuinely in-flight (unresolved) state for a slot is
@@ -764,16 +772,14 @@ impl BlockMachineStorage {
         }
     }
 
-    /// Raises the effective commitment floor for `slot` to `level` (a no-op for the floor
-    /// itself if it's already there or higher -- but the resolved winner's delivery is
-    /// still (re-)attempted regardless, since a `supersede_resolved_bank` can clear
-    /// delivered history without changing the floor), emits the corresponding update(s)
-    /// immediately if the resolved winner's content is available, and retroactively
-    /// propagates the same floor up the parent chain the first time it's raised, so an
-    /// ancestor that never gets its own direct commitment status update from geyser (this
-    /// does happen -- geyser does not guarantee one arrives for every slot) still ends up
-    /// at least at its descendants' commitment level.
+    /// Raises `slot`'s commitment floor to `level` and delivers it, after every ancestor still
+    /// below `level`: geyser can skip a parent's status, and a parent must reach clients first.
     fn bump_slot_commitment(&mut self, slot: Slot, level: CommitmentLevel) {
+        self.raise_slot_commitment(slot, level, false);
+    }
+
+    /// `inherited` marks a level that reaches `slot` from a descendant, not from its own status.
+    fn raise_slot_commitment(&mut self, slot: Slot, level: CommitmentLevel, inherited: bool) {
         let already_at_level = self
             .slot_min_commitment
             .get(&slot)
@@ -783,17 +789,18 @@ impl BlockMachineStorage {
         }
 
         self.try_infer_sole_candidate_winner(slot);
+        if inherited && !already_at_level && self.resolved_bank_per_slot.contains_key(&slot) {
+            metrics::missed_status_message_inc(commitment_slot_status(level));
+        }
+        // A floor raised on an earlier call has already reached the ancestors.
+        if !already_at_level {
+            if let Some(parent) = self.resolved_parent_of(slot) {
+                self.raise_slot_commitment(parent, level, true);
+            }
+        }
+        // Tried even at the same floor: supersede_resolved_bank can clear the delivered history.
         if let Some(frozen) = self.resolved_frozen_bank(slot) {
             self.emit_commitment_levels_up_to(slot, level, &frozen);
-        }
-
-        if already_at_level {
-            // The floor was already raised (and thus already propagated to ancestors) on
-            // an earlier call; nothing further to walk up for.
-            return;
-        }
-        if let Some(parent) = self.resolved_parent_of(slot) {
-            self.bump_slot_commitment(parent, level);
         }
     }
 

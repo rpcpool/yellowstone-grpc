@@ -10,6 +10,14 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+## 2026-12-04
+
+- yellowstone-grpc-geyser 17.0.4
+
+### Fixes
+
+- plugin: optimistically confirmed slots on slow Agave hosts could cause slot skips in the plugin.
+
 ## 2026-11-27
 
 - yellowstone-grpc-geyser 17.0.3
