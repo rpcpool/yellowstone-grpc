@@ -26,6 +26,7 @@ use {
 
 pub mod block_footer;
 pub mod blockmachine;
+pub mod commitment;
 pub mod deshred;
 pub mod gossip;
 pub mod misc;
