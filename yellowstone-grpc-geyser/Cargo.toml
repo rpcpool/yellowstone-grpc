@@ -25,6 +25,7 @@ foldhash = { workspace = true }
 arc-swap = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
+blake3 = { workspace = true }
 bs58 = { workspace = true }
 bytes = { workspace = true }
 bytesize = { workspace = true, features = ["serde"]}
@@ -77,7 +78,7 @@ solana-bls-signatures = { workspace = true }
 solana-clock = { workspace = true }
 solana-commitment-config = { workspace = true }
 solana-hash = { workspace = true }
-solana-message = { workspace = true }
+solana-message = { workspace = true, features = ["wincode"] }
 solana-pubkey = { workspace = true }
 solana-signature = { workspace = true }
 solana-transaction = { workspace = true, features = ["wincode"] }

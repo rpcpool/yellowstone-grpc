@@ -1,5 +1,5 @@
 use {
-    super::convert_to,
+    super::{convert_to, transaction_id::TransactionId},
     agave_geyser_plugin_interface::{
         block_footer::VersionedBlockFooter,
         geyser_plugin_interface::{
@@ -193,6 +193,8 @@ pub struct MessageAccountInfo {
     pub data: Bytes,
     pub write_version: u64,
     pub txn_signature: Option<Signature>,
+    /// [`TransactionId`] of the transaction that wrote the account, if one did.
+    pub transaction_id: Option<TransactionId>,
     pub pre_encoded: OnceLock<Vec<u8>>,
 }
 
@@ -209,6 +211,9 @@ impl MessageAccountInfo {
             data,
             write_version: info.write_version,
             txn_signature: info.txn.map(|txn| *txn.signature()),
+            transaction_id: info
+                .txn
+                .and_then(|txn| TransactionId::from_sanitized_message(txn.message())),
             pre_encoded: OnceLock::new(),
         }
     }
@@ -258,6 +263,8 @@ pub struct MessageTransactionInfo {
     pub transaction: confirmed_block::Transaction,
     pub meta: confirmed_block::TransactionStatusMeta,
     pub index: usize,
+    /// [`TransactionId`] of the message; `None` only if it could not be serialized.
+    pub transaction_id: Option<TransactionId>,
     pub account_keys: FoldHashSet<Pubkey>,
     pub pre_encoded: OnceLock<Vec<u8>>,
     /// Per-tx cache of token-balance owners under `TokenAccountsMode::All`.
@@ -297,6 +304,7 @@ impl MessageTransactionInfo {
             transaction: convert_to::create_transaction(info.transaction),
             meta: convert_to::create_transaction_meta(info.transaction_status_meta),
             index: info.index,
+            transaction_id: TransactionId::from_versioned_message(&info.transaction.message),
             account_keys,
             pre_encoded: OnceLock::new(),
             token_owners_all: OnceLock::new(),
@@ -770,17 +778,131 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use {
-        super::MessageBlockFooter,
+        super::{MessageAccountInfo, MessageBlockFooter, MessageTransactionInfo},
+        crate::plugin::transaction_id::TransactionId,
         agave_geyser_plugin_interface::{
             block_footer::{
                 BlockFinalizationCert, BlockFooterV1, NotarRewardCertificate,
                 SkipRewardCertificate, VersionedBlockFooter, VotesAggregate,
             },
-            geyser_plugin_interface::ReplicaBlockFooterInfo,
+            geyser_plugin_interface::{
+                ReplicaAccountInfoV3, ReplicaBlockFooterInfo, ReplicaTransactionInfoV4,
+            },
+            transaction_status_meta::TransactionStatusMeta,
         },
         solana_bls_signatures::SignatureCompressed,
         solana_hash::Hash,
+        solana_message::{
+            compiled_instruction::CompiledInstruction,
+            v0::{self, LoadedAddresses, LoadedMessage, MessageAddressTableLookup},
+            MessageHeader, SanitizedMessage, VersionedMessage,
+        },
+        solana_pubkey::Pubkey,
+        solana_signature::Signature,
+        solana_transaction::{sanitized::SanitizedTransaction, versioned::VersionedTransaction},
+        std::collections::HashSet,
     };
+
+    fn v0_message() -> v0::Message {
+        v0::Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+            recent_blockhash: Hash::new_unique(),
+            instructions: vec![CompiledInstruction {
+                program_id_index: 1,
+                accounts: vec![0, 2],
+                data: vec![1, 2, 3],
+            }],
+            address_table_lookups: vec![MessageAddressTableLookup {
+                account_key: Pubkey::new_unique(),
+                writable_indexes: vec![0],
+                readonly_indexes: vec![],
+            }],
+        }
+    }
+
+    fn account_info<'a>(
+        pubkey: &'a Pubkey,
+        txn: Option<&'a SanitizedTransaction>,
+    ) -> ReplicaAccountInfoV3<'a> {
+        ReplicaAccountInfoV3 {
+            pubkey: pubkey.as_ref(),
+            lamports: 1,
+            owner: pubkey.as_ref(),
+            executable: false,
+            rent_epoch: 0,
+            data: &[],
+            write_version: 1,
+            txn,
+        }
+    }
+
+    #[test]
+    fn transaction_and_its_account_update_share_a_transaction_id() {
+        let message = v0_message();
+        let loaded_addresses = LoadedAddresses {
+            writable: vec![Pubkey::new_unique()],
+            readonly: vec![],
+        };
+        let signature = Signature::from([3; 64]);
+        let versioned = VersionedTransaction {
+            signatures: vec![signature],
+            message: VersionedMessage::V0(message.clone()),
+        };
+        // Agave's message_hash is left at the default: the id must not depend on it.
+        let sanitized = SanitizedTransaction::try_new_from_fields(
+            SanitizedMessage::V0(LoadedMessage::new(
+                message,
+                loaded_addresses.clone(),
+                &HashSet::new(),
+            )),
+            Hash::default(),
+            false,
+            vec![signature],
+        )
+        .unwrap();
+        let meta = TransactionStatusMeta {
+            status: Ok(()),
+            fee: 5000,
+            pre_balances: &[],
+            post_balances: &[],
+            inner_instructions: None,
+            log_messages: None,
+            pre_token_balances: None,
+            post_token_balances: None,
+            rewards: None,
+            loaded_addresses: &loaded_addresses,
+            return_data: None,
+            compute_units_consumed: None,
+            cost_units: None,
+        };
+        let transaction = MessageTransactionInfo::from_geyser(&ReplicaTransactionInfoV4 {
+            signature: &signature,
+            message_hash: &Hash::default(),
+            is_vote: false,
+            transaction: &versioned,
+            transaction_status_meta: &meta,
+            index: 0,
+        });
+        let pubkey = Pubkey::new_unique();
+        let account = MessageAccountInfo::from_geyser(&account_info(&pubkey, Some(&sanitized)));
+
+        let expected = TransactionId::from_versioned_message(&versioned.message);
+        assert!(expected.is_some());
+        assert_eq!(transaction.transaction_id, expected);
+        assert_eq!(account.transaction_id, expected);
+    }
+
+    #[test]
+    fn account_update_without_a_transaction_has_no_transaction_id() {
+        let pubkey = Pubkey::new_unique();
+        let account = MessageAccountInfo::from_geyser(&account_info(&pubkey, None));
+        assert_eq!(account.transaction_id, None);
+    }
 
     fn footer_message(footer: &VersionedBlockFooter<'_>) -> MessageBlockFooter {
         let info = ReplicaBlockFooterInfo {
