@@ -6,6 +6,7 @@ use {
                 prost_bytes_encode_raw, prost_bytes_encoded_len, prost_field_encoded_len,
             },
             message::{MessageAccountInfo, MessageTransactionInfo},
+            transaction_id::TRANSACTION_ID_LEN,
         },
     },
     solana_pubkey::Pubkey,
@@ -43,12 +44,17 @@ impl TransactionEncoder {
         if index != 0u64 {
             prost::encoding::uint64::encode(5u32, &index, buf);
         }
+        if let Some(transaction_id) = &tx.transaction_id {
+            prost_bytes_encode_raw(6u32, transaction_id.as_ref(), buf);
+        }
     }
 
     pub fn encoded_len(tx: &MessageTransactionInfo) -> usize {
         use prost::encoding::message;
         const SIGNATURE_FIELD_ENCODED_LEN: usize =
             prost_field_encoded_len(1u32, size_of::<Signature>());
+        const TRANSACTION_ID_FIELD_ENCODED_LEN: usize =
+            prost_field_encoded_len(6u32, TRANSACTION_ID_LEN);
 
         let index = tx.index as u64;
 
@@ -65,6 +71,8 @@ impl TransactionEncoder {
             } else {
                 0
             }
+            + tx.transaction_id
+                .map_or(0, |_| TRANSACTION_ID_FIELD_ENCODED_LEN)
     }
 }
 
@@ -95,6 +103,9 @@ impl AccountEncoder {
         if let Some(value) = &account.txn_signature {
             prost_bytes_encode_raw(8u32, value.as_ref(), &mut buf);
         }
+        if let Some(value) = &account.transaction_id {
+            prost_bytes_encode_raw(9u32, value.as_ref(), &mut buf);
+        }
 
         if account.pre_encoded.set(buf).is_err() {
             metrics::pre_encoded_cache_miss("account");
@@ -106,6 +117,8 @@ impl AccountEncoder {
         const OWNER_FIELD_ENCODED_LEN: usize = prost_field_encoded_len(3u32, size_of::<Pubkey>());
         const SIGNATURE_FIELD_ENCODED_LEN: usize =
             prost_field_encoded_len(8u32, size_of::<Signature>());
+        const TRANSACTION_ID_FIELD_ENCODED_LEN: usize =
+            prost_field_encoded_len(9u32, TRANSACTION_ID_LEN);
 
         PUBKEY_FIELD_ENCODED_LEN
             + if account.lamports != 0u64 {
@@ -137,6 +150,9 @@ impl AccountEncoder {
             + account
                 .txn_signature
                 .map_or(0, |_| SIGNATURE_FIELD_ENCODED_LEN)
+            + account
+                .transaction_id
+                .map_or(0, |_| TRANSACTION_ID_FIELD_ENCODED_LEN)
     }
 }
 

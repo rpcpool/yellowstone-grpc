@@ -6,6 +6,7 @@ use {
             MessageAccount, MessageAccountInfo, MessageBlock, MessageBlockFooter, MessageBlockMeta,
             MessageEntry, MessageSlot, MessageTransaction, MessageTransactionInfo, SlotStatus,
         },
+        transaction_id::{TransactionId, TRANSACTION_ID_LEN},
     },
     bytes::Bytes,
     prost_types::Timestamp,
@@ -73,6 +74,7 @@ pub fn account_info(
         rent_epoch: 0,
         data: Bytes::from(data),
         write_version: 7,
+        transaction_id: txn_signature.map(|_| TransactionId::from([7; TRANSACTION_ID_LEN])),
         txn_signature,
         pre_encoded: OnceLock::new(),
     }
@@ -232,6 +234,7 @@ pub fn message_transaction(
             transaction: convert_to::create_transaction(&versioned),
             meta,
             index: 1,
+            transaction_id: TransactionId::from_versioned_message(&versioned.message),
             account_keys: account_keys.into_iter().collect(),
             pre_encoded: OnceLock::new(),
             token_owners_all: OnceLock::new(),

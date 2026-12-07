@@ -221,6 +221,9 @@ message SubscribeUpdateAccountInfo {
   bytes data = 6;
   uint64 write_version = 7;
   optional bytes txn_signature = 8;
+  // blake3 of the wincode-serialized message of the transaction that wrote the account.
+  // Equals SubscribeUpdateTransactionInfo.transaction_id of that transaction.
+  optional bytes transaction_id = 9;
 }
 
 message SubscribeUpdateSlot {
@@ -245,6 +248,8 @@ message SubscribeUpdateTransactionInfo {
   solana.storage.ConfirmedBlock.Transaction transaction = 3;
   solana.storage.ConfirmedBlock.TransactionStatusMeta meta = 4;
   uint64 index = 5;
+  // blake3 of the wincode-serialized message, with no domain prefix.
+  optional bytes transaction_id = 6;
 }
 
 message SubscribeUpdateTransactionStatus {

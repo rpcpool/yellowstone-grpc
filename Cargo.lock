@@ -7424,6 +7424,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "base64 0.22.1",
+ "blake3",
  "bs58",
  "bytes",
  "bytesize 2.7.0",

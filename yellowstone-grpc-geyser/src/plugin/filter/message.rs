@@ -13,6 +13,7 @@ use {
                 MessageDeshredUpdateParent, MessageEntry, MessageEntryUpdateParent, MessageSlot,
                 MessageTransaction, MessageTransactionInfo,
             },
+            transaction_id::TRANSACTION_ID_LEN,
         },
     },
     bytes::{
@@ -284,6 +285,7 @@ impl FilteredUpdate {
             data: Bytes::from(data_slice),
             write_version: acc.write_version,
             txn_signature: acc.txn_signature.map(|s| s.as_ref().into()),
+            transaction_id: acc.transaction_id.map(|id| id.as_ref().into()),
         }
     }
 
@@ -297,6 +299,7 @@ impl FilteredUpdate {
             transaction: Some(tx.transaction.clone()),
             meta: Some(tx.meta.clone()),
             index: tx.index as u64,
+            transaction_id: tx.transaction_id.map(|id| id.as_ref().into()),
         }
     }
 
@@ -630,6 +633,9 @@ impl FilteredUpdateAccount {
         if let Some(value) = &account.txn_signature {
             prost_bytes_encode_raw(8u32, value.as_ref(), buf);
         }
+        if let Some(value) = &account.transaction_id {
+            prost_bytes_encode_raw(9u32, value.as_ref(), buf);
+        }
     }
 
     fn account_encoded_len(
@@ -640,6 +646,8 @@ impl FilteredUpdateAccount {
         const OWNER_FIELD_ENCODED_LEN: usize = prost_field_encoded_len(3u32, size_of::<Pubkey>());
         const SIGNATURE_FIELD_ENCODED_LEN: usize =
             prost_field_encoded_len(8u32, size_of::<Signature>());
+        const TRANSACTION_ID_FIELD_ENCODED_LEN: usize =
+            prost_field_encoded_len(9u32, TRANSACTION_ID_LEN);
 
         // use pre-encoded length if: no slicing and pre-encoded exists
         if data_slice.as_ref().is_empty() {
@@ -681,6 +689,9 @@ impl FilteredUpdateAccount {
             + account
                 .txn_signature
                 .map_or(0, |_| SIGNATURE_FIELD_ENCODED_LEN)
+            + account
+                .transaction_id
+                .map_or(0, |_| TRANSACTION_ID_FIELD_ENCODED_LEN)
     }
 }
 
@@ -844,6 +855,9 @@ impl FilteredUpdateTransaction {
         if index != 0u64 {
             ::prost::encoding::uint64::encode(5u32, &index, buf);
         }
+        if let Some(value) = &tx.transaction_id {
+            prost_bytes_encode_raw(6u32, value.as_ref(), buf);
+        }
     }
 
     fn tx_encoded_len(tx: &MessageTransactionInfo) -> usize {
@@ -867,6 +881,8 @@ impl FilteredUpdateTransaction {
             } else {
                 0
             }
+            + tx.transaction_id
+                .map_or(0, |id| prost_bytes_encoded_len(6u32, id.as_ref()))
     }
 }
 
@@ -1440,6 +1456,7 @@ pub mod tests {
                 MessageAccount, MessageAccountInfo, MessageBlockMeta, MessageEntry,
                 MessageTransaction, MessageTransactionInfo,
             },
+            transaction_id::{TransactionId, TRANSACTION_ID_LEN},
         },
         agave_geyser_plugin_interface::transaction_status_meta as mirror,
         bytes::Bytes,
@@ -1513,6 +1530,8 @@ pub mod tests {
                                     data: Bytes::from(data.clone()),
                                     write_version,
                                     txn_signature,
+                                    transaction_id: txn_signature
+                                        .map(|_| TransactionId::from([7; TRANSACTION_ID_LEN])),
                                     pre_encoded: OnceLock::new(),
                                 });
                             }
@@ -1629,6 +1648,9 @@ pub mod tests {
                                 transaction: convert_to::create_transaction(&tx.transaction),
                                 meta: create_transaction_meta(&tx.meta),
                                 index,
+                                transaction_id: TransactionId::from_versioned_message(
+                                    &tx.transaction.message,
+                                ),
                                 account_keys: FoldHashSet::new(),
                                 pre_encoded: OnceLock::new(),
                                 token_owners_all: OnceLock::new(),
@@ -1857,6 +1879,9 @@ pub mod tests {
                                             data: Bytes::from(data.clone()),
                                             write_version,
                                             txn_signature,
+                                            transaction_id: txn_signature.map(|_| {
+                                                TransactionId::from([7; TRANSACTION_ID_LEN])
+                                            }),
                                             pre_encoded: OnceLock::new(),
                                         };
                                         AccountEncoder::pre_encode(&account_with);
@@ -1871,6 +1896,9 @@ pub mod tests {
                                             data: Bytes::from(data.clone()),
                                             write_version,
                                             txn_signature,
+                                            transaction_id: txn_signature.map(|_| {
+                                                TransactionId::from([7; TRANSACTION_ID_LEN])
+                                            }),
                                             pre_encoded: OnceLock::new(),
                                         };
 
@@ -1980,6 +2008,7 @@ pub mod tests {
                     transaction: tx.transaction.clone(),
                     meta: tx.meta.clone(),
                     index: tx.index,
+                    transaction_id: tx.transaction_id,
                     account_keys: tx.account_keys.clone(),
                     pre_encoded: OnceLock::new(),
                     token_owners_all: OnceLock::new(),
@@ -1998,6 +2027,7 @@ pub mod tests {
                     transaction: tx.transaction.clone(),
                     meta: tx.meta.clone(),
                     index: tx.index,
+                    transaction_id: tx.transaction_id,
                     account_keys: tx.account_keys.clone(),
                     pre_encoded: OnceLock::new(),
                     token_owners_all: OnceLock::new(),
