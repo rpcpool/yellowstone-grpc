@@ -18,7 +18,7 @@ base64 = { workspace = true }
 wincode = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-stream = { workspace = true, features = ["sync"] }
-rustls = { workspace = true, features = ["ring"] }
+rustls = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
