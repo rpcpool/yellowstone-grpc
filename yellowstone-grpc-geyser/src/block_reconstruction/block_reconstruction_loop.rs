@@ -5,6 +5,7 @@
 
 use {
     crate::{
+        bank_thread::BankThread,
         block_reconstruction::block_machine::BlockMachineStorage,
         geyser::{let_woken_task_run_first, RelayedItem},
         geyser_subscriber::{BankSpan, ReplayCut},
@@ -255,6 +256,8 @@ impl GrpcService {
     /// * `replay_first_available_slot` - Set to the oldest replayable slot after each pass, or
     ///   [`None`] when replay is off.
     /// * `replay_stored_slots` - How many slots of sealed banks to keep for replay.
+    /// * `bank_thread` - Takes the banks of the slots evicted in each pass.
+    #[allow(clippy::too_many_arguments)]
     pub async fn block_reconstruction_loop<St>(
         mut messages_rx: St,
         broadcast: SubscriberChannels,
@@ -263,6 +266,7 @@ impl GrpcService {
         replay_stored_slots_rx: Option<mpsc::Receiver<ReplayStoredSlotsRequest>>,
         replay_first_available_slot: Option<Arc<AtomicU64>>,
         replay_stored_slots: u64,
+        bank_thread: BankThread,
     ) where
         St: BatchStream<Item = BlockReconstructionMessage> + Unpin + Send + 'static,
     {
@@ -306,7 +310,7 @@ impl GrpcService {
                     };
 
                     metrics::block_reconstruction_queue_size_dec_by(buffered_size as i64);
-                    let relayed_at_pass_end = Self::take_in(&mut block_machine, &mut owner_indexes, &relay_tx, &mut position, buffered_messages.drain(..)).await;
+                    let relayed_at_pass_end = Self::take_in(&mut block_machine, &mut owner_indexes, &relay_tx, &bank_thread, &mut position, buffered_messages.drain(..)).await;
 
                     let min_replayable_slot = block_machine.min_replayable_slot();
                     if let (Some(min_slot), Some(replay_first_available_slot)) = (min_replayable_slot, replay_first_available_slot.as_ref()) {
@@ -430,7 +434,8 @@ impl GrpcService {
     }
 
     /// Takes `messages` into `block_machine` and sends the banks they complete, at each level
-    /// they reach.
+    /// they reach. The [`BankThread`] frees the banks of the slots evicted in the pass, since
+    /// freeing a whole bank takes milliseconds.
     ///
     /// The lifecycle statuses of a raw batch, except [`CreatedBank`](SlotStatus::CreatedBank), go
     /// to confirmed and finalized as they land. Every batch waits for the end of the pass. Then
@@ -447,6 +452,7 @@ impl GrpcService {
     /// * `block_machine` - The banks being reconstructed.
     /// * `owner_indexes` - Sends the confirmed and finalized batches.
     /// * `relay_tx` - The relay to geyser_loop.
+    /// * `bank_thread` - Takes the banks of the slots evicted in the pass.
     /// * `position` - Updated with what was taken in and sent.
     /// * `messages` - What geyser_loop handed over.
     ///
@@ -458,6 +464,7 @@ impl GrpcService {
         block_machine: &mut BlockMachineStorage,
         owner_indexes: &mut OwnerIndexes,
         relay_tx: &mpsc::UnboundedSender<RelayedItem>,
+        bank_thread: &BankThread,
         position: &mut BroadcastPosition,
         messages: impl Iterator<Item = BlockReconstructionMessage>,
     ) -> bool {
@@ -585,6 +592,7 @@ impl GrpcService {
         for (commitment_level, held_batch) in position.held_batches.drain(..) {
             owner_indexes.send_batch(commitment_level, held_batch);
         }
+        bank_thread.hand_over_banks(block_machine);
 
         if let Some(min_slot) = block_machine.min_replayable_slot() {
             position
