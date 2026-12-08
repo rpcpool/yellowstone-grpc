@@ -80,6 +80,14 @@ const fn commitment_rank(level: CommitmentLevel) -> u8 {
     }
 }
 
+const fn commitment_slot_status(level: CommitmentLevel) -> SlotStatus {
+    match level {
+        CommitmentLevel::Processed => SlotStatus::Processed,
+        CommitmentLevel::Confirmed => SlotStatus::Confirmed,
+        CommitmentLevel::Finalized => SlotStatus::Finalized,
+    }
+}
+
 const MINIMUM_FINALIZED_SLOT_TO_BUFFER: usize = 10;
 
 // How many slots' worth of lag before genuinely in-flight (unresolved) state for a slot is
@@ -764,16 +772,45 @@ impl BlockMachineStorage {
         }
     }
 
-    /// Raises the effective commitment floor for `slot` to `level` (a no-op for the floor
-    /// itself if it's already there or higher -- but the resolved winner's delivery is
-    /// still (re-)attempted regardless, since a `supersede_resolved_bank` can clear
-    /// delivered history without changing the floor), emits the corresponding update(s)
-    /// immediately if the resolved winner's content is available, and retroactively
-    /// propagates the same floor up the parent chain the first time it's raised, so an
-    /// ancestor that never gets its own direct commitment status update from geyser (this
-    /// does happen -- geyser does not guarantee one arrives for every slot) still ends up
-    /// at least at its descendants' commitment level.
+    /// Raises `slot`'s commitment floor to `level` and delivers it, after every ancestor still
+    /// below `level`: geyser can skip a parent's status, and a parent must reach clients first.
     fn bump_slot_commitment(&mut self, slot: Slot, level: CommitmentLevel) {
+        self.raise_slot_commitment(slot, level, false);
+    }
+
+    /// Raises `slot`'s commitment floor to `level`. It raises every ancestor still below `level`
+    /// first, then delivers each newly reached level, parent first.
+    ///
+    /// Geyser does not send a commitment status for every slot. For example, Agave drops slot
+    /// N's Confirmed when the root passes N while its confirmation tracker still waits for N's
+    /// transaction statuses. N then reaches Confirmed only through a descendant:
+    ///
+    /// ```text
+    /// slot 9 ◄──── slot 10 ◄──── slot 11
+    /// Confirmed    (skipped)     Confirmed
+    ///
+    /// geyser sends:   Confirmed(9) ─► Confirmed(11)
+    ///
+    /// child first:    Confirmed(9) ─► Confirmed(11) ─► Confirmed(10)
+    ///                                  ✘ a client that follows the confirmed slots sees
+    ///                                    slot 10 skipped, then out of order
+    ///
+    /// parent first:   raise_slot_commitment(11, Confirmed, false)
+    ///                 ├─ floor of 11 = Confirmed
+    ///                 ├─ raise_slot_commitment(10, Confirmed, true)
+    ///                 │  ├─ floor of 10 = Confirmed, counted in missed_status_message_total
+    ///                 │  ├─ raise_slot_commitment(9, Confirmed, true): already there, stop
+    ///                 │  └─ deliver Confirmed(10)
+    ///                 └─ deliver Confirmed(11)
+    ///
+    /// clients get:    Confirmed(9) ─► Confirmed(10) ─► Confirmed(11)   ✔
+    /// ```
+    ///
+    /// Finalized works the same way. A slot gets each lower level it has not had first, so
+    /// Processed comes before Confirmed. An ancestor whose bank has not sealed gets its level
+    /// when the bank seals. `inherited` marks a level that reaches `slot` from a descendant, not
+    /// from its own status.
+    fn raise_slot_commitment(&mut self, slot: Slot, level: CommitmentLevel, inherited: bool) {
         let already_at_level = self
             .slot_min_commitment
             .get(&slot)
@@ -783,17 +820,18 @@ impl BlockMachineStorage {
         }
 
         self.try_infer_sole_candidate_winner(slot);
+        if inherited && !already_at_level && self.resolved_bank_per_slot.contains_key(&slot) {
+            metrics::missed_status_message_inc(commitment_slot_status(level));
+        }
+        // A floor raised on an earlier call has already reached the ancestors.
+        if !already_at_level {
+            if let Some(parent) = self.resolved_parent_of(slot) {
+                self.raise_slot_commitment(parent, level, true);
+            }
+        }
+        // Tried even at the same floor: supersede_resolved_bank can clear the delivered history.
         if let Some(frozen) = self.resolved_frozen_bank(slot) {
             self.emit_commitment_levels_up_to(slot, level, &frozen);
-        }
-
-        if already_at_level {
-            // The floor was already raised (and thus already propagated to ancestors) on
-            // an earlier call; nothing further to walk up for.
-            return;
-        }
-        if let Some(parent) = self.resolved_parent_of(slot) {
-            self.bump_slot_commitment(parent, level);
         }
     }
 
@@ -1949,6 +1987,89 @@ mod tests {
                 seen.contains(&(11, level)),
                 "descendant slot 11 must reach {level:?} via same-slot gap-filling: {seen:?}"
             );
+        }
+    }
+
+    /// Geyser can skip the commitment status of any slot. Whatever it skips, each delivered
+    /// update follows the same level on the slot's parent and the level below on the slot.
+    #[test]
+    fn commitment_updates_follow_parent_and_lower_level_whatever_geyser_skips() {
+        // Slot 12 has no block, so slot 13's parent is 11.
+        const CHAIN: [(Slot, Slot); 5] = [(10, 9), (11, 10), (13, 11), (14, 13), (16, 14)];
+        let parent_in_chain = |slot: Slot| {
+            let (_, parent) = CHAIN.iter().find(|&&(chain_slot, _)| chain_slot == slot)?;
+            CHAIN
+                .iter()
+                .any(|&(chain_slot, _)| chain_slot == *parent)
+                .then_some(*parent)
+        };
+        let statuses: Vec<(usize, SlotStatus)> = (0..CHAIN.len())
+            .flat_map(|link| [(link, SlotStatus::Confirmed), (link, SlotStatus::Finalized)])
+            .collect();
+
+        for sent_mask in 0..(1u32 << statuses.len()) {
+            // Agave sends what it does not skip in slot order: per slot, or one level after the other.
+            for one_level_at_a_time in [false, true] {
+                let mut sent_statuses: Vec<(usize, SlotStatus)> = statuses
+                    .iter()
+                    .enumerate()
+                    .filter(|&(bit, _)| sent_mask & (1 << bit) != 0)
+                    .map(|(_, &status)| status)
+                    .collect();
+                if one_level_at_a_time {
+                    sent_statuses
+                        .sort_by_key(|&(link, status)| (status == SlotStatus::Finalized, link));
+                }
+
+                let mut storage = BlockMachineStorage::new(16);
+                for (link, &(slot, parent)) in CHAIN.iter().enumerate() {
+                    drive_bank_to_processed(&mut storage, slot, link as BankId + 1, Some(parent));
+                }
+                for &(link, status) in &sent_statuses {
+                    let (slot, parent) = CHAIN[link];
+                    // Agave sends Confirmed without a parent, and Finalized with one.
+                    let parent = (status == SlotStatus::Finalized).then_some(parent);
+                    storage.add(make_commitment_msg(
+                        slot,
+                        parent,
+                        status,
+                        link as BankId + 1,
+                    ));
+                }
+                let mut delivered = Vec::new();
+                while let Some((update, _)) = storage.pop_ready_block() {
+                    delivered.push((update.slot, update.commitment));
+                }
+
+                for &(link, status) in &sent_statuses {
+                    let slot = CHAIN[link].0;
+                    let level = if status == SlotStatus::Finalized {
+                        CommitmentLevel::Finalized
+                    } else {
+                        CommitmentLevel::Confirmed
+                    };
+                    assert!(
+                        delivered.contains(&(slot, level)),
+                        "{level:?} for slot {slot} was not delivered; sent {sent_statuses:?}"
+                    );
+                }
+                for (index, &(slot, level)) in delivered.iter().enumerate() {
+                    let lower_level = match level {
+                        CommitmentLevel::Processed => None,
+                        CommitmentLevel::Confirmed => Some(CommitmentLevel::Processed),
+                        CommitmentLevel::Finalized => Some(CommitmentLevel::Confirmed),
+                    };
+                    let parent_update = parent_in_chain(slot).map(|parent| (parent, level));
+                    let lower_update = lower_level.map(|lower| (slot, lower));
+                    for required in parent_update.into_iter().chain(lower_update) {
+                        assert!(
+                            delivered[..index].contains(&required),
+                            "{level:?} for slot {slot} came before {required:?}; \
+                             sent {sent_statuses:?}, delivered {delivered:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 
