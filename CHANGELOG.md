@@ -26,6 +26,7 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 - plugin: optimistically confirmed slots on slow Agave hosts could cause slot skips in the plugin.
 - plugin: HTTP-backed auth no longer panics when a forwarded header, `x-token` by default, holds bytes that are not valid ASCII. The request is now treated as unauthenticated and the resolver is not called. The panic was raised inside the connection task, before authentication finished. [#949](https://github.com/rpcpool/yellowstone-grpc/pull/949). Closes [#948](https://github.com/rpcpool/yellowstone-grpc/issues/948)
+- plugin: an unload no longer leaves the file watcher's thread and its inotify instance behind. Each unload leaked both, so after enough reloads a load failed with `failed to create file watcher`.
 
 ### Misc
 

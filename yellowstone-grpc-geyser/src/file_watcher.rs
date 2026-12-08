@@ -4,7 +4,7 @@ use {
     std::{
         fmt,
         path::{Path, PathBuf},
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, Weak},
     },
 };
 
@@ -109,7 +109,9 @@ impl fmt::Debug for FileWatcher {
 }
 
 struct FileChangeEvHandler {
-    inner: Arc<Mutex<Inner>>,
+    /// The watcher state, held weakly: the watcher's thread holds this handler, and the state
+    /// holds the watcher.
+    inner: Weak<Mutex<Inner>>,
 }
 
 impl FileChangeEvHandler {
@@ -124,6 +126,16 @@ impl FileChangeEvHandler {
 }
 
 impl EventHandler for FileChangeEvHandler {
+    /// Calls the callback of each registration that a relevant event matches, while a
+    /// [`FileWatcher`] holds the watcher state.
+    ///
+    /// # Arguments
+    ///
+    /// * `event_result` - The event the watcher read, or its error, which is logged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the watcher state's mutex is poisoned.
     fn handle_event(&mut self, event_result: notify::Result<Event>) {
         match event_result {
             Ok(event) => {
@@ -131,8 +143,11 @@ impl EventHandler for FileChangeEvHandler {
                     return;
                 }
 
+                let Some(watcher_state) = self.inner.upgrade() else {
+                    return;
+                };
                 let registrations_snapshot = {
-                    let guard = self.inner.lock().expect("file watcher mutex poisoned");
+                    let guard = watcher_state.lock().expect("file watcher mutex poisoned");
                     guard.registrations.clone()
                 };
 
@@ -157,7 +172,7 @@ impl FileWatcher {
             next_registration_id: 0,
         }));
         let handler = FileChangeEvHandler {
-            inner: Arc::clone(&inner),
+            inner: Arc::downgrade(&inner),
         };
         // Unless we see a useful case in prod to follow symlinks, we will disable it to avoid potential security issues with symlink attacks.
         let watcher = notify::RecommendedWatcher::new(
