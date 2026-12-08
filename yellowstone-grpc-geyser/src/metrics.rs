@@ -3,7 +3,7 @@ use {
         config::ConfigPrometheus,
         plugin::{
             filter::{Filter, FilterStats},
-            message::SlotStatus,
+            message::{CommitmentLevel, SlotStatus},
         },
         version::Version,
     },
@@ -225,6 +225,22 @@ lazy_static::lazy_static! {
         ]),
         &["subscriber_id", "type", "prop"]
     ).unwrap();
+
+    static ref REVERSE_INDEX_ENTRIES: IntGaugeVec = IntGaugeVec::new(
+        Opts::new(
+            "yellowstone_grpc_geyser_reverse_index_entries",
+            "Index keys that indexed subscribers claim in the reverse index, by commitment level"
+        ),
+        &["commitment"]
+    ).unwrap();
+
+    static ref REVERSE_INDEX_HITS: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "yellowstone_grpc_geyser_reverse_index_hits_total",
+            "Messages that reach indexed subscribers (path=index) or passthrough subscribers (path=passthrough), by commitment level"
+        ),
+        &["commitment", "path"]
+    ).unwrap();
 }
 
 pub struct PrometheusService;
@@ -274,6 +290,8 @@ impl PrometheusService {
             register!(METHOD_RATELIMITED_COUNT);
 
             register!(FILTER_STATS);
+            register!(REVERSE_INDEX_ENTRIES);
+            register!(REVERSE_INDEX_HITS);
 
             VERSION
                 .with_label_values(&[
@@ -469,6 +487,65 @@ pub fn incr_geyser_untrack_slot_event_dropped() {
     GEYSER_UNTRACK_SLOT_EVENT_DROPPED.inc();
 }
 
+/// The counter of updates sent under one subscriber id, to keep and bump without a label lookup
+/// per update.
+///
+/// # Arguments
+///
+/// * `subscriber_id` - The subscriber id whose updates it counts.
+///
+/// # Returns
+///
+/// The `yellowstone_grpc_geyser_message_sent_count` counter for `subscriber_id`, the one
+/// [`incr_grpc_message_sent_counter`] bumps.
+pub fn grpc_message_sent_counter(subscriber_id: &str) -> IntCounter {
+    GRPC_MESSAGE_SENT.with_label_values(&[subscriber_id])
+}
+
+/// The gauge of one commitment level's reverse index entries, to keep and set without a label
+/// lookup per change.
+///
+/// # Arguments
+///
+/// * `commitment_level` - The level of the reverse index.
+///
+/// # Returns
+///
+/// The `yellowstone_grpc_geyser_reverse_index_entries` gauge for `commitment_level`.
+pub fn reverse_index_entries_gauge(commitment_level: CommitmentLevel) -> IntGauge {
+    REVERSE_INDEX_ENTRIES.with_label_values(&[commitment_level.as_str()])
+}
+
+/// The counter of one commitment level's messages that reach an indexed subscriber, to keep and
+/// bump without a label lookup per batch.
+///
+/// # Arguments
+///
+/// * `commitment_level` - The level of the reverse index.
+///
+/// # Returns
+///
+/// The `yellowstone_grpc_geyser_reverse_index_hits_total` counter for `commitment_level` and the
+/// `index` path.
+pub fn reverse_index_hit_counter(commitment_level: CommitmentLevel) -> IntCounter {
+    REVERSE_INDEX_HITS.with_label_values(&[commitment_level.as_str(), "index"])
+}
+
+/// The counter of one commitment level's messages broadcast to at least one passthrough
+/// subscriber, to keep and bump without a label lookup per batch.
+///
+/// # Arguments
+///
+/// * `commitment_level` - The level of the passthrough channel.
+///
+/// # Returns
+///
+/// The `yellowstone_grpc_geyser_reverse_index_hits_total` counter for `commitment_level` and the
+/// `passthrough` path.
+pub fn passthrough_hit_counter(commitment_level: CommitmentLevel) -> IntCounter {
+    REVERSE_INDEX_HITS.with_label_values(&[commitment_level.as_str(), "passthrough"])
+}
+
 pub fn incr_grpc_message_sent_counter<S: AsRef<str>>(remote_id: S) {
     GRPC_MESSAGE_SENT
         .with_label_values(&[remote_id.as_ref()])
@@ -658,6 +735,7 @@ pub fn reset_metrics() {
     INVALID_FULL_BLOCKS.reset();
     GRPC_SUBSCRIBER_SEND_BANDWIDTH_LOAD.reset();
     GRPC_SUBSCRIBER_QUEUE_SIZE.reset();
+    REVERSE_INDEX_ENTRIES.reset();
 
     // Reset counter vectors (clears all label combinations)
     MISSED_STATUS_MESSAGE.reset();
@@ -668,6 +746,7 @@ pub fn reset_metrics() {
     GRPC_SERVICE_OUTBOUND_BYTES.reset();
     GRPC_SUBSCRIPTION_LIMIT_EXCEEDED.reset();
     GRPC_METHOD_CALL_COUNT.reset();
+    REVERSE_INDEX_HITS.reset();
 
     // Pre-encoding
     PRE_ENCODED_CACHE_HIT.reset();

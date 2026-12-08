@@ -417,6 +417,115 @@ impl Filter {
         self.commitment
     }
 
+    /// The index keys that find every message this filter can match, so an owner's index can
+    /// deliver its updates.
+    ///
+    /// Each part of the filter needs keys that every message it matches carries:
+    ///
+    /// - an account filter: its `account` list without a cuckoo filter, else its `owner` list when
+    ///   it has no memcmp;
+    /// - a transaction or transaction status filter without `token_accounts`: the smallest of
+    ///   its `account_required` keys, else its `account_include` list without a cuckoo filter;
+    /// - a slot, entry, block meta or block footer filter: its kind's key, and an entry filter
+    ///   with `include_update_parent` the UpdateParent key too.
+    ///
+    /// A message these keys find is only a candidate: [`Filter::get_updates`] makes the exact
+    /// match.
+    ///
+    /// # Returns
+    ///
+    /// The keys, sorted and without repeats, or [`None`] when the filter has a blocks filter, a
+    /// part without such keys, or more than
+    /// [`MAX_INDEX_KEYS`](crate::reverse_index::MAX_INDEX_KEYS) distinct keys. A key that several
+    /// parts list counts once. A filter that asks for nothing gets an empty list.
+    pub fn index_keys(&self) -> Option<Vec<crate::reverse_index::IndexKey>> {
+        use crate::reverse_index::{IndexKey, MAX_INDEX_KEYS};
+
+        /// Appends the index keys of one part of the filter to `index_keys`, unless the part
+        /// alone lists more than [`MAX_INDEX_KEYS`] keys.
+        ///
+        /// A part lists each of its keys once, so such a part never fits. A key that several
+        /// parts list is appended once per part, and counts once after the final dedup.
+        ///
+        /// # Arguments
+        ///
+        /// * `index_keys` - The index keys so far.
+        /// * `added_index_keys` - The index keys of one part, each listed once.
+        ///
+        /// # Returns
+        ///
+        /// `Some(())` once `added_index_keys` is appended, or [`None`] if it lists more than
+        /// [`MAX_INDEX_KEYS`] keys.
+        fn try_extend(
+            index_keys: &mut Vec<IndexKey>,
+            added_index_keys: impl ExactSizeIterator<Item = IndexKey>,
+        ) -> Option<()> {
+            (added_index_keys.len() <= MAX_INDEX_KEYS).then(|| index_keys.extend(added_index_keys))
+        }
+
+        if !self.blocks.filters.is_empty() {
+            return None;
+        }
+        let mut index_keys = Vec::new();
+        for account_aggregate in self.accounts.aggregates() {
+            let has_memcmp = account_aggregate
+                .account_state
+                .as_ref()
+                .is_some_and(|account_state| !account_state.memcmp.is_empty());
+            match (
+                &account_aggregate.accounts,
+                &account_aggregate.accounts_cuckoo,
+                &account_aggregate.owners,
+            ) {
+                (Some(account_pubkeys), None, _) => try_extend(
+                    &mut index_keys,
+                    account_pubkeys.iter().copied().map(IndexKey::Account),
+                )?,
+                (_, _, Some(owner_pubkeys)) if !has_memcmp => try_extend(
+                    &mut index_keys,
+                    owner_pubkeys.iter().copied().map(IndexKey::Owner),
+                )?,
+                _ => return None,
+            }
+        }
+        let transactions_filters = self.transactions.filters.iter();
+        for (_, txn_filter) in transactions_filters.chain(&self.transactions_status.filters) {
+            if txn_filter.token_accounts.is_some() {
+                return None;
+            }
+            if let Some(min_required_pubkey) = txn_filter.account_required.iter().min() {
+                index_keys.push(IndexKey::Transaction(*min_required_pubkey));
+            } else if !txn_filter.account_include.is_empty() && txn_filter.account_cuckoo.is_none()
+            {
+                let include_pubkeys = txn_filter.account_include.vec.iter().copied();
+                try_extend(&mut index_keys, include_pubkeys.map(IndexKey::Transaction))?;
+            } else {
+                return None;
+            }
+        }
+        if !self.slots.filters.is_empty() {
+            index_keys.push(IndexKey::Slots);
+        }
+        if !self.entries.filters.is_empty() {
+            index_keys.push(IndexKey::Entries);
+        }
+        if !self.entries.update_parent_filters.is_empty() {
+            index_keys.push(IndexKey::UpdateParent);
+        }
+        if !self.blocks_meta.filters.is_empty() {
+            index_keys.push(IndexKey::BlocksMeta);
+        }
+        if !self.block_footer.filters.iter().all(Vec::is_empty) {
+            index_keys.push(IndexKey::BlockFooter);
+        }
+        index_keys.sort_unstable();
+        index_keys.dedup();
+        if index_keys.len() > MAX_INDEX_KEYS {
+            return None;
+        }
+        Some(index_keys)
+    }
+
     pub fn get_updates(
         &self,
         message: &Message,

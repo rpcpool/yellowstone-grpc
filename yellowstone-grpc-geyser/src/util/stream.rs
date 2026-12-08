@@ -354,6 +354,21 @@ where
     pub fn current_weight(&self) -> usize {
         self.shared.capacity - self.shared.semaphore.available_permits()
     }
+
+    /// Closes the channel to every sender, then queues `last_item` without waiting for room.
+    ///
+    /// From then on, [`LoadAwareSender::send`] and [`LoadAwareSender::try_send`] fail on every
+    /// clone, including a send that waits for room. The receiver gets what the channel holds,
+    /// then `last_item`, which weighs nothing. The receiver still ends only once every sender
+    /// drops.
+    ///
+    /// # Arguments
+    ///
+    /// * `last_item` - The last item the receiver gets.
+    pub fn close_with(&self, last_item: T) {
+        self.shared.semaphore.close();
+        let _ = self.inner.send((0, last_item));
+    }
 }
 
 impl<T> LoadAwareReceiver<T> {
