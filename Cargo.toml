@@ -79,7 +79,7 @@ rayon = "1.11.0"
 reqwest = { version = "0.13.0" }
 rustls = "0.23.0"
 serde = "1.0.145"
-serde_json = "1.0.86"
+serde_json = "1.0.157"
 toml = "0.8"
 siphasher = "1"
 socket2 = "0.6.4"
@@ -129,7 +129,6 @@ solana-pubkey = "4.0.0"
 solana-signature = "3.0.0"
 solana-signer = "4.0.0"
 solana-transaction = "6.0.0"
-# We need to pin this to 3.2.0 because introduce a breaking changing in 3.3.0 which prevents compilation of solana-storage-proto.
 solana-transaction-error = { version = "4.1.0", features = ["serde"] }
 
 # Solana Misc

@@ -40,7 +40,7 @@ pub const RECONNECT_FILTER_KEY: &str = "__reconn";
 /// Initialize crypto provider once.
 fn init_crypto_provider() {
   INITIALIZE_CRYPTO_PROVIDER.call_once(|| {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
   });
 }
 

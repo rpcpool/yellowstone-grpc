@@ -3,7 +3,10 @@ use {
         billing::REPORT_INTERVAL,
         plugin::filter::{
             limits::FilterLimits,
-            message::{WeightScales, DEFAULT_ACCOUNT_DATA_UNIT, DEFAULT_TRANSACTION_DATA_UNIT},
+            message::{
+                WeightScales, DEFAULT_ACCOUNT_DATA_UNIT, DEFAULT_FILTER_NAME_DATA_UNIT,
+                DEFAULT_TRANSACTION_DATA_UNIT,
+            },
         },
     },
     agave_geyser_plugin_interface::geyser_plugin_interface::{
@@ -276,6 +279,15 @@ impl<'de> Deserialize<'de> for GrpcAddresses {
     }
 }
 
+/// The gRPC server's settings, the `grpc` section of the plugin config. A missing key takes its
+/// default, and an unknown key fails to load.
+///
+/// # Examples
+///
+/// ```ignore
+/// let config_grpc: ConfigGrpc = serde_json::from_str(r#"{"filter_apply_interval": "1s"}"#)?;
+/// assert_eq!(config_grpc.filter_apply_interval, Duration::from_secs(1));
+/// ```
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigGrpc {
@@ -371,6 +383,30 @@ pub struct ConfigGrpc {
         with = "humantime_serde"
     )]
     pub filter_names_cleanup_interval: Duration,
+    /// The shortest time between two filter changes applied for one client. A later change sent
+    /// sooner waits, and the newest waiting one applies. A change sent during a `from_slot`
+    /// replay or a startup snapshot also waits until it ends. The first request that asks for
+    /// something, and pings, apply at once. `0s` applies every change at once, or at the end of
+    /// the replay or snapshot it was sent during.
+    #[serde(
+        default = "ConfigGrpc::default_filter_apply_interval",
+        with = "humantime_serde"
+    )]
+    pub filter_apply_interval: Duration,
+    /// The shortest time between two slices of an owner's index work, which claims and releases
+    /// index keys for index changes. `0s` lets a slice run in every pass.
+    #[serde(
+        default = "ConfigGrpc::default_reverse_index_interval",
+        with = "humantime_serde"
+    )]
+    pub reverse_index_interval: Duration,
+    /// The longest one slice of index work runs, plus one step of 64 index keys. `0s` runs one
+    /// step per slice.
+    #[serde(
+        default = "ConfigGrpc::default_reverse_index_budget",
+        with = "humantime_serde"
+    )]
+    pub reverse_index_budget: Duration,
     /// Number of slots stored for re-broadcast (replay)
     #[serde(
         default = "ConfigGrpc::default_replay_stored_slots",
@@ -648,6 +684,33 @@ impl ConfigGrpc {
         Duration::from_secs(1)
     }
 
+    /// The default [`ConfigGrpc::filter_apply_interval`].
+    ///
+    /// # Returns
+    ///
+    /// 500 ms.
+    const fn default_filter_apply_interval() -> Duration {
+        Duration::from_millis(500)
+    }
+
+    /// The default [`ConfigGrpc::reverse_index_interval`].
+    ///
+    /// # Returns
+    ///
+    /// 1 ms.
+    const fn default_reverse_index_interval() -> Duration {
+        Duration::from_millis(1)
+    }
+
+    /// The default [`ConfigGrpc::reverse_index_budget`].
+    ///
+    /// # Returns
+    ///
+    /// 100 µs.
+    const fn default_reverse_index_budget() -> Duration {
+        Duration::from_micros(100)
+    }
+
     const fn default_replay_stored_slots() -> u64 {
         150
     }
@@ -700,6 +763,9 @@ impl ConfigGrpc {
                 transaction_data_unit: capacities
                     .weight_transaction_data_unit
                     .unwrap_or(DEFAULT_TRANSACTION_DATA_UNIT),
+                filter_name_data_unit: capacities
+                    .weight_filter_name_data_unit
+                    .unwrap_or(DEFAULT_FILTER_NAME_DATA_UNIT),
             },
         }
     }
@@ -755,6 +821,10 @@ pub struct ConfigGrpcCapacities {
     pub weight_account_data_unit: Option<usize>,
     #[serde(default, deserialize_with = "deserialize_int_str_maybe")]
     pub weight_transaction_data_unit: Option<usize>,
+    /// Bytes of filter names that add one unscaled weight unit to a Subscribe queue update.
+    /// Defaults to `1024`; `0` turns it off.
+    #[serde(default, deserialize_with = "deserialize_int_str_maybe")]
+    pub weight_filter_name_data_unit: Option<usize>,
 }
 
 /// Queue capacities and update weights after [`ConfigGrpc::resolved_capacities`] applies the
@@ -964,6 +1034,26 @@ mod tests {
         );
         assert_eq!(off.account_data_unit, 0);
         assert_eq!(off.transaction_data_unit, 0);
+    }
+
+    #[test]
+    fn filter_name_data_unit_defaults_to_1024_and_zero_turns_it_off() {
+        let filter_name_data_unit = |config_json: &str| {
+            serde_json::from_str::<ConfigGrpc>(config_json)
+                .expect("valid grpc config")
+                .resolved_capacities()
+                .weight_scales
+                .filter_name_data_unit
+        };
+        assert_eq!(filter_name_data_unit(r#"{}"#), 1024);
+        assert_eq!(
+            filter_name_data_unit(r#"{"capacities": {"weight_filter_name_data_unit": "2_048"}}"#),
+            2048
+        );
+        assert_eq!(
+            filter_name_data_unit(r#"{"capacities": {"weight_filter_name_data_unit": 0}}"#),
+            0
+        );
     }
 
     #[test]
