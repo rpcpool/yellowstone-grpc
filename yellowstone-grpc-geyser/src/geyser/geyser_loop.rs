@@ -42,10 +42,10 @@ impl GrpcService {
     /// **Lifecycle statuses** ([`FirstShredReceived`](SlotStatus::FirstShredReceived),
     /// [`Completed`](SlotStatus::Completed), [`CreatedBank`](SlotStatus::CreatedBank),
     /// [`Dead`](SlotStatus::Dead)):
-    /// Sent immediately at Processed, with the rest of the raw data. `FirstShredReceived`,
-    /// `Completed` and `Dead` name no bank: block reconstruction also sends them to Confirmed
-    /// and Finalized as they land. A bank's `CreatedBank` goes out at Confirmed and Finalized
-    /// with the bank's content, when the bank reaches that level, and never as it lands there.
+    /// Sent immediately at Processed, with the rest of the raw data. Block reconstruction also
+    /// sends `FirstShredReceived`, `Completed` and `Dead` to Confirmed and Finalized as they
+    /// land. A bank's `CreatedBank` goes out at Confirmed and Finalized with the bank's content,
+    /// when the bank reaches that level, and never as it lands there.
     ///
     /// **Commitment statuses** ([`Processed`](SlotStatus::Processed),
     /// [`Confirmed`](SlotStatus::Confirmed), [`Finalized`](SlotStatus::Finalized)):

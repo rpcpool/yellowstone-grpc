@@ -575,6 +575,10 @@ pub fn message_queue_size_inc() {
     MESSAGE_QUEUE_SIZE.inc()
 }
 
+pub fn message_queue_size_inc_by(amount: i64) {
+    MESSAGE_QUEUE_SIZE.add(amount);
+}
+
 pub fn deshred_queue_size_inc(amount: i64) {
     DESHRED_QUEUE_SIZE.add(amount);
 }

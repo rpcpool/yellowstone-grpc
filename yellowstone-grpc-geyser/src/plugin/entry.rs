@@ -290,6 +290,9 @@ impl GeyserPlugin for Plugin {
                     unreachable!("ReplicaAccountInfoVersions::V0_0_2 is not supported")
                 }
                 ReplicaAccountInfoVersions::V0_0_3(info) => info,
+                ReplicaAccountInfoVersions::V0_0_4(_info) => {
+                    unreachable!("ReplicaAccountInfoVersions::V0_0_4 is not supported")
+                }
             };
 
             if let Ok(owner) = Pubkey::try_from(account.owner) {
@@ -333,6 +336,9 @@ impl GeyserPlugin for Plugin {
                     unreachable!("ReplicaAccountInfoVersions::V0_0_2 is not supported")
                 }
                 ReplicaAccountInfoVersions::V0_0_3(info) => info,
+                ReplicaAccountInfoVersions::V0_0_4(_info) => {
+                    unreachable!("ReplicaAccountInfoVersions::V0_0_4 is not supported")
+                }
             };
 
             if let Ok(owner) = Pubkey::try_from(account.owner) {
@@ -391,7 +397,7 @@ impl GeyserPlugin for Plugin {
                     // They used to go straight to block reconstruction and could overtake everything still queued in geyser_loop:
                     //
                     // 1. A Dead for an older bank discarded the new bank whose status overtook it.
-                    //    Dead names a slot, not a bank, so it discards every bank registered for that slot.
+                    //    Block reconstruction discards every bank registered for the Dead's slot.
                     //
                     //    slot 9 ◄── slot 10
                     //               ├── b1   replay fails → Dead(10)
@@ -448,9 +454,12 @@ impl GeyserPlugin for Plugin {
                     //    result          slot 10 is never delivered at Confirmed
                     inner.send_message(message.clone());
                 }
-                variant @ (SlotStatus::FirstShredReceived
-                | SlotStatus::Dead(_)
-                | SlotStatus::Completed) => {
+                SlotStatus::Dead(_) => {
+                    // geyser_loop sends it at processed. Block reconstruction discards the slot's
+                    // banks and sends it at confirmed and finalized, as it lands.
+                    inner.send_message(message.clone());
+                }
+                variant @ (SlotStatus::FirstShredReceived | SlotStatus::Completed) => {
                     unreachable!(
                         "variant {:?} is expected to be emitted from `update_slot_status`",
                         variant
@@ -485,8 +494,7 @@ impl GeyserPlugin for Plugin {
     ///
     /// * `slot` - The slot.
     /// * `parent` - The slot's parent, if the validator knows it.
-    /// * `status` - [`SlotStatus::FirstShredReceived`], [`SlotStatus::Completed`] or
-    ///   [`SlotStatus::Dead`].
+    /// * `status` - [`SlotStatus::FirstShredReceived`] or [`SlotStatus::Completed`].
     ///
     /// # Returns
     ///
@@ -496,7 +504,8 @@ impl GeyserPlugin for Plugin {
     ///
     /// Panics if the plugin is not loaded, or if `status` is one that
     /// [`GeyserPlugin::update_bank_status`] reports: [`SlotStatus::Processed`],
-    /// [`SlotStatus::Confirmed`], [`SlotStatus::Rooted`] or [`SlotStatus::CreatedBank`].
+    /// [`SlotStatus::Confirmed`], [`SlotStatus::Rooted`], [`SlotStatus::CreatedBank`] or
+    /// [`SlotStatus::Dead`].
     fn update_slot_status(
         &self,
         slot: u64,
@@ -510,11 +519,12 @@ impl GeyserPlugin for Plugin {
             inner.send_message(message.clone());
 
             match status {
-                SlotStatus::FirstShredReceived | SlotStatus::Completed | SlotStatus::Dead(_) => {}
+                SlotStatus::FirstShredReceived | SlotStatus::Completed => {}
                 variant @ (SlotStatus::Processed
                 | SlotStatus::Confirmed
                 | SlotStatus::Rooted
-                | SlotStatus::CreatedBank) => {
+                | SlotStatus::CreatedBank
+                | SlotStatus::Dead(_)) => {
                     unreachable!(
                         "variant {:?} expected to be emitted from `update_bank_status`",
                         variant

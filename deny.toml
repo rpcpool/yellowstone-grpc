@@ -29,6 +29,7 @@ ignore = [
     # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0543
     "RUSTSEC-2026-0543",
 
+    # curve25519-dalek 4.1.3, pinned by the agave 4.5.0-rc.1 crates, fixed only in 5.1.0
     # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0620
     "RUSTSEC-2026-0620",
 ]

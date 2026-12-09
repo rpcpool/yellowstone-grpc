@@ -5545,16 +5545,16 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(1), harness.handle_reconstruction).await;
         }
 
-        /// Bank 1 for slot 10 dies, and its repaired replacement, bank 2, is processed. `Dead`
-        /// names a slot, not a bank, so bank 2's Processed must reach block reconstruction after
-        /// that `Dead`, or the `Dead` discards bank 2 too. The statuses keep that order by going
-        /// through geyser_loop, which must not broadcast them itself.
+        /// Bank 1 for slot 10 dies, and its repaired replacement, bank 2, is processed. Block
+        /// reconstruction discards every bank of a `Dead`'s slot, so bank 2's Processed must reach
+        /// it after that `Dead`, or the `Dead` discards bank 2 too. The statuses keep that order by
+        /// going through geyser_loop, which must not broadcast them itself.
         #[tokio::test]
         async fn replacement_bank_after_dead_is_delivered_once_at_processed() {
             let mut harness = spawn_loop();
             let mut messages = vec![
                 bank_status(10, SlotStatus::CreatedBank, Some(1)),
-                bank_status(10, SlotStatus::Dead, None),
+                bank_status(10, SlotStatus::Dead, Some(1)),
             ];
             messages.extend(sealed_bank(10, 2));
             messages.push(bank_status(10, SlotStatus::Processed, Some(2)));
