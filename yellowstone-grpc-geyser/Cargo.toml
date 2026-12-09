@@ -1,6 +1,6 @@
 [package]
 name = "yellowstone-grpc-geyser"
-version = "18.0.0-rc5+solana.4.5.0.rc.1"
+version = "18.0.0-rc6+solana.4.5.0.rc.1"
 authors = { workspace = true }
 edition = { workspace = true }
 description = "Yellowstone gRPC Geyser Plugin"
