@@ -14,7 +14,9 @@ use {
         task::{Context, Poll},
     },
     tonic::Status,
-    yellowstone_grpc_proto::prelude::{subscribe_update::UpdateOneof, SlotStatus, SubscribeUpdate},
+    yellowstone_grpc_proto::prelude::{
+        subscribe_update::UpdateOneof, SlotStatus, SubscribeRequest, SubscribeUpdate,
+    },
 };
 
 /// Identifies one bank: its slot and the `bank_id` the server's validator gave it.
@@ -35,6 +37,26 @@ enum ContentId {
     TransactionStatus(u64),
     Entry(u64),
     CreatedBank,
+}
+
+#[derive(Debug, Default)]
+struct LiveTail {
+    content: HashSet<ContentId>,
+    replay_reached_tail: bool,
+}
+
+impl LiveTail {
+    fn covers_replay(&mut self, id: ContentId, expects_created_bank: bool) -> bool {
+        if self.content.contains(&id) {
+            self.replay_reached_tail = true;
+        }
+        // Confirmed and finalized send CreatedBank first live. Replay sends it after construction writes.
+        if id == ContentId::CreatedBank {
+            self.content.insert(id);
+        }
+        self.replay_reached_tail
+            && (!expects_created_bank || self.content.contains(&ContentId::CreatedBank))
+    }
 }
 
 /// What one update tells the [`BankTracker`].
@@ -159,7 +181,9 @@ pub(crate) struct BankTracker {
     /// Banks sealed on a connection that replayed them from their start.
     complete: HashSet<BankRef>,
     /// Content delivered on a live connection that may have joined partway through the bank.
-    live_content: HashMap<BankRef, HashSet<ContentId>>,
+    live_content: HashMap<BankRef, LiveTail>,
+    /// Whether this replay must also deliver CreatedBank to the user.
+    expects_created_bank: bool,
     /// Lowest bank covered from its start by the current connection.
     replay_from_slot: Option<u64>,
     /// Determines which banks a later reconnect can still replay.
@@ -242,6 +266,12 @@ impl BankTracker {
         visible.then_some(update)
     }
 
+    pub(crate) fn set_replay_request(&mut self, request: &SubscribeRequest) {
+        self.expects_created_bank = request.slots.values().any(|filter| {
+            filter.interslot_updates == Some(true) && filter.filter_by_commitment != Some(true)
+        });
+    }
+
     fn replay_covers(&self, bank: BankRef) -> bool {
         self.replay_from_slot.is_some_and(|slot| bank.slot >= slot)
     }
@@ -251,8 +281,8 @@ impl BankTracker {
             // Once the replay reaches the previously delivered tail, the two cover the bank.
             if id.is_some_and(|id| {
                 self.live_content
-                    .get(&bank)
-                    .is_some_and(|tail| tail.contains(&id))
+                    .get_mut(&bank)
+                    .is_some_and(|tail| tail.covers_replay(id, self.expects_created_bank))
             }) {
                 self.open.remove(&bank);
                 return;
@@ -262,7 +292,11 @@ impl BankTracker {
                 self.last_confirmed
                     .is_none_or(|slot| bank.slot >= slot.saturating_sub(slots_behind))
             }) {
-                self.live_content.entry(bank).or_default().insert(id);
+                self.live_content
+                    .entry(bank)
+                    .or_default()
+                    .content
+                    .insert(id);
             }
         }
         self.open.insert(bank);

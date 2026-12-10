@@ -273,6 +273,7 @@ where
                             return Poll::Pending;
                         }
                         Poll::Ready(Ok(stream)) => {
+                            connecting.tracker.set_replay_request(&this.request.load());
                             this.connection =
                                 Connection::Open(TrackedStream::new(stream, connecting.tracker));
                         }
@@ -609,6 +610,100 @@ mod tests {
                 .map(|call| call.from_slot)
                 .collect();
             assert_eq!(starts, [None, Some(10), Some(10), Some(10)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_live_join_can_miss_created_bank_before_its_accounts() {
+        use yellowstone_grpc_proto::prelude::{
+            CommitmentLevel, SubscribeRequestFilterSlots, SubscribeUpdateAccountInfo,
+        };
+
+        let bank = BankRef {
+            slot: 10,
+            bank_id: 10,
+        };
+        let mut write = account(bank.slot, bank.bank_id);
+        let Some(UpdateOneof::Account(msg)) = &mut write.update_oneof else {
+            unreachable!()
+        };
+        msg.account = Some(SubscribeUpdateAccountInfo {
+            pubkey: vec![1; 32],
+            write_version: 1,
+            ..Default::default()
+        });
+        let slot_update = |status: SlotStatus| SubscribeUpdate {
+            filters: vec!["slots".to_owned()],
+            update_oneof: Some(UpdateOneof::Slot(SubscribeUpdateSlot {
+                slot: bank.slot,
+                bank_id: Some(bank.bank_id),
+                status: status as i32,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let created = slot_update(SlotStatus::SlotCreatedBank);
+        let confirmed = slot_update(SlotStatus::SlotConfirmed);
+        let mut req = SubscribeRequest {
+            commitment: Some(CommitmentLevel::Confirmed as i32),
+            ..Default::default()
+        };
+        req.accounts.insert("user".to_owned(), Default::default());
+        req.slots.insert(
+            "slots".to_owned(),
+            SubscribeRequestFilterSlots {
+                interslot_updates: Some(true),
+                ..Default::default()
+            },
+        );
+
+        for cut in [1, 2] {
+            let connector = ScriptedConnector::default();
+            let first = connector.accept();
+            // At confirmed the live CreatedBank went out before the construction write.
+            first.unbounded_send(Ok(write.clone())).unwrap();
+            first
+                .unbounded_send(Ok(internal_meta(bank.slot, bank.bank_id)))
+                .unwrap();
+            first.unbounded_send(Ok(confirmed.clone())).unwrap();
+            drop(first);
+            let second = connector.accept();
+            // Replay preserves the original position of CreatedBank, after the construction write.
+            let replay = [&write, &created];
+            for &update in &replay[..cut] {
+                second.unbounded_send(Ok(update.clone())).unwrap();
+            }
+            drop(second);
+            let mut stream = ReconnectStream::connect(
+                connector,
+                ReconnectRequest::new(req.clone()),
+                config(ReconnectPolicy::default(), 3),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                next(&mut stream).await,
+                ReconnectEvent::Update(write.clone())
+            );
+            assert_eq!(
+                next(&mut stream).await,
+                ReconnectEvent::Update(confirmed.clone())
+            );
+            assert_eq!(
+                next(&mut stream).await,
+                disconnected(vec![], Some(bank.slot))
+            );
+            for &update in &replay[..cut] {
+                assert_eq!(
+                    next(&mut stream).await,
+                    ReconnectEvent::Update(update.clone())
+                );
+            }
+            let expected = if cut == 1 { vec![bank] } else { vec![] };
+            assert_eq!(
+                next(&mut stream).await,
+                disconnected(expected, Some(bank.slot))
+            );
         }
     }
 
