@@ -57,11 +57,11 @@
     "@swc/jest": "^0.2.39",
     "@types/jest": "^30.0.0",
     "@types/node": "^26.1.1",
-    "dotenv": "^17.4.2",
+    "dotenv": "^18.0.10",
     "jest": "^30.4.2",
     "jest-json-schema": "^6.1.0",
     "prettier": "^3.9.5",
-    "recast": "^0.23.12",
+    "recast": "^0.24.4",
     "ts-proto": "^2.12.0",
     "typescript": "^7.0.2"
   },
