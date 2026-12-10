@@ -595,6 +595,11 @@ pub fn message_queue_size_dec_by(amount: i64) {
     MESSAGE_QUEUE_SIZE.sub(amount);
 }
 
+#[cfg(test)]
+pub fn message_queue_size() -> i64 {
+    MESSAGE_QUEUE_SIZE.get()
+}
+
 pub fn deshred_queue_size_dec() {
     DESHRED_QUEUE_SIZE.dec()
 }
