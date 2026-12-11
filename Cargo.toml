@@ -106,14 +106,14 @@ notify = "8.2.0"
 agave-geyser-plugin-interface = "6.0.0"
 
 # Agave Monorepo
-agave-feature-set = "4.5.0"
-agave-votor-messages = "4.5.0"
-solana-account-decoder = "4.5.0"
-solana-entry = "4.5.0"
+agave-feature-set = "=4.5.0"
+agave-votor-messages = "=4.5.0"
+solana-account-decoder = "=4.5.0"
+solana-entry = "=4.5.0"
 solana-logger = "3.0.0"
-solana-storage-proto = "4.5.0"
-solana-transaction-context = "4.5.0"
-solana-transaction-status = "4.5.0"
+solana-storage-proto = "=4.5.0"
+solana-transaction-context = "=4.5.0"
+solana-transaction-status = "=4.5.0"
 
 # Solana SDK
 solana-message = "6.0.0"
@@ -137,7 +137,7 @@ spl-token-2022-interface = "2.1.0"
 # Yellowstone
 yellowstone-block-machine = { version = "0.12.0", default-features = false }
 yellowstone-grpc-client = { path = "yellowstone-grpc-client", version = "17.0.0" }
-yellowstone-grpc-geyser = { path = "yellowstone-grpc-geyser", version = "18.0.0" }
+yellowstone-grpc-geyser = { path = "yellowstone-grpc-geyser", version = "18.0.0+solana.4.5.0" }
 yellowstone-grpc-proto = { path = "yellowstone-grpc-proto", version = "15.0.0", default-features = false }
 yellowstone-grpc-e2e-macros = { path = "yellowstone-grpc-e2e-macros", version = "0.1.0" }
 yellowstone-grpc-tools = { path = "yellowstone-grpc-tools", version = "0.1.0" }
