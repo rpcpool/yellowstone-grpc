@@ -21,6 +21,74 @@ pub const DEFAULT_RATE_LIMIT_MAX_HITS_FALLBACK: i32 = 1000;
 pub const DEFAULT_METHOD_RATELIMIT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const DEFAULT_METHOD_RATELIMIT_GC_TICK: usize = 1024;
 
+/// Applies a per-client method limit shared by all listeners.
+#[derive(Debug, Clone)]
+pub struct GlobalMethodRatelimiter {
+    methods: Arc<std::collections::HashMap<String, std::num::NonZeroU64>>,
+    window: Duration,
+    states: Arc<DashMap<(String, String), MethodWindowState>>,
+    request_counter: Arc<AtomicUsize>,
+}
+
+impl GlobalMethodRatelimiter {
+    pub fn new(config: crate::config::GlobalMethodRatelimitConfig) -> Self {
+        Self {
+            methods: Arc::new(config.methods),
+            window: config.window,
+            states: Arc::new(DashMap::new()),
+            request_counter: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn inner_call(
+        &self,
+        request: http::Request<()>,
+        now: std::time::Instant,
+    ) -> Result<http::Request<()>, tonic::Status> {
+        let path = request.uri().path();
+        let Some(limit) = self.methods.get(path) else {
+            return Ok(request);
+        };
+        let Some(info) = request.extensions().get::<crate::auth::SubscriptionInfo>() else {
+            return Ok(request);
+        };
+        let identity = info.subscription_id.clone();
+        if self
+            .request_counter
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            % DEFAULT_METHOD_RATELIMIT_GC_TICK
+            == 0
+        {
+            let idle = self.window.max(DEFAULT_METHOD_RATELIMIT_IDLE_TIMEOUT);
+            self.states
+                .retain(|_, state| now.saturating_duration_since(state.last_seen) <= idle);
+        }
+        let mut state = self
+            .states
+            .entry((identity, path.to_owned()))
+            .or_insert_with(|| MethodWindowState {
+                limiter: TokenBucketRateLimiter::new(limit.get(), self.window),
+                last_seen: now,
+            });
+        let decision = state.limiter.check_at(now);
+        state.last_seen = now;
+        if !decision.allowed {
+            metrics::incr_method_ratelimited_count(&info.subscription_id, path);
+            return Err(tonic::Status::resource_exhausted(
+                "global method rate limit exceeded",
+            ));
+        }
+        Ok(request)
+    }
+}
+
+impl HttpInterceptor for GlobalMethodRatelimiter {
+    fn call(&mut self, request: http::Request<()>) -> Result<http::Request<()>, tonic::Status> {
+        self.inner_call(request, std::time::Instant::now())
+    }
+}
+
 pub struct PrometheusRatelimitCallbacks;
 
 impl RatelimitedCallbacks for PrometheusRatelimitCallbacks {
@@ -234,6 +302,51 @@ mod tests {
         }
 
         request
+    }
+
+    #[test]
+    fn global_limit_is_per_subscriber_shared_and_skips_unauthenticated() {
+        let config =
+            serde_json::from_str(r#"{"window":"10s","methods":{"/geyser.Geyser/Subscribe":3}}"#)
+                .unwrap();
+        let limiter = GlobalMethodRatelimiter::new(config);
+        let other_listener = limiter.clone();
+        let now = std::time::Instant::now();
+        let sub = |id: &str| {
+            Some(SubscriptionInfo {
+                subscription_id: id.to_string(),
+                ratelimits: None,
+            })
+        };
+        let request = |id| make_request("/geyser.Geyser/Subscribe", id);
+        for _ in 0..3 {
+            assert!(limiter.inner_call(request(sub("a")), now).is_ok());
+        }
+        assert_eq!(
+            other_listener
+                .inner_call(request(sub("a")), now)
+                .unwrap_err()
+                .code(),
+            tonic::Code::ResourceExhausted
+        );
+        assert!(other_listener.inner_call(request(sub("b")), now).is_ok());
+        assert!(limiter.inner_call(request(None), now).is_ok());
+        assert!(limiter
+            .inner_call(make_request("/geyser.Geyser/Ping", sub("a")), now)
+            .is_ok());
+        assert!(limiter
+            .inner_call(request(sub("a")), now + Duration::from_secs(4))
+            .is_ok());
+    }
+
+    #[test]
+    fn global_config_rejects_zero_limit() {
+        assert!(
+            serde_json::from_str::<crate::config::GlobalMethodRatelimitConfig>(
+                r#"{"methods":{"/geyser.Geyser/Subscribe":0}}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
