@@ -22,6 +22,19 @@ solana-validator --geyser-plugin-config yellowstone-grpc-geyser/config.json
 cargo-fmt && cargo run --bin config-check -- --config yellowstone-grpc-geyser/config.json
 ```
 
+### Global method rate limits
+
+Set `grpc.global_method_ratelimit` to limit method calls per authenticated subscription ID across listeners:
+
+```json
+"global_method_ratelimit": {
+  "window": "10s",
+  "methods": { "/geyser.Geyser/Subscribe": 3 }
+}
+```
+
+The limiter uses a token bucket. This example allows a burst of three calls and refills three tokens per 10 seconds. It does not enforce a strict rolling window. The global limit applies in addition to subscription-specific limits. Requests without a subscription ID bypass it. The limit counts gRPC method calls, not messages on an existing stream. The window defaults to 10 seconds, and method limits must be positive.
+
 ### gRPC listen, TLS, and auth configuration
 
 The recommended way to configure gRPC listeners is `grpc.listen`.

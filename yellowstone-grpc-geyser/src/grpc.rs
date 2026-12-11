@@ -30,7 +30,7 @@ use {
             message::{CommitmentLevel, Message, MessageBlockMeta, SlotStatus},
             proto::geyser_server::{Geyser, GeyserServer},
         },
-        ratelimit::{MethodRatelimiter, PrometheusRatelimitCallbacks},
+        ratelimit::{GlobalMethodRatelimiter, MethodRatelimiter, PrometheusRatelimitCallbacks},
         reverse_index::{
             ClientIndexing, IndexChange, IndexKey, IndexWorkLimits, LeaveOnDrop,
             INDEX_KEYS_PER_STEP,
@@ -1595,12 +1595,16 @@ impl GrpcService {
         // Spawn one server task per listener
         let rate_limit_table = SharedRateLimitTable::default();
         let ip_conncur = config.ip_conncur_rate_limit;
+        let global_method_ratelimiter = config
+            .global_method_ratelimit
+            .map(GlobalMethodRatelimiter::new);
         for listener in listeners {
             let shutdown = shutdown_grpc.clone();
             let x_token = x_token.clone();
             let health_service = health_service.clone();
             let service = service.clone();
             let rate_limit_table = rate_limit_table.clone();
+            let global_method_ratelimiter = global_method_ratelimiter.clone();
             task_tracker.spawn(async move {
                 if let Err(e) = with_listener!(listener, |incoming, auth| {
                     let rate_limited_incoming = RateLimitedIncoming::new(
@@ -1615,6 +1619,7 @@ impl GrpcService {
                         service,
                         traffic_reporting_threshold,
                         auth,
+                        global_method_ratelimiter,
                     ) {
                         Ok(built_service) => {
                             GrpcService::serve_listener(
@@ -2291,6 +2296,7 @@ impl GrpcService {
         service: GeyserServer<GrpcService>,
         traffic_reporting_threshold: ByteSize,
         auth: Option<AuthConfig>,
+        global_method_ratelimiter: Option<GlobalMethodRatelimiter>,
     ) -> anyhow::Result<tonic::service::Routes>
     where
         H: tonic_health::pb::health_server::Health,
@@ -2397,6 +2403,11 @@ impl GrpcService {
             x_token: x_token.clone(),
         })
         .named_layer(http_intercepted_svc);
+
+        let intercepted_svc = HttpInterceptorLayer::new(OptionalHttpInterceptor::from_option(
+            global_method_ratelimiter,
+        ))
+        .named_layer(intercepted_svc);
 
         let mut routes = tonic::service::Routes::builder();
         routes.add_service(health_service);
