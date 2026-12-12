@@ -1063,7 +1063,7 @@ pub struct GrpcService {
     subscription_tracker: SubscriptionTracker,
     blocks_meta: Option<Arc<BlockMetaStorage>>,
     subscribe_id: Arc<AtomicUsize>,
-    snapshot_rx: Arc<Mutex<Option<crossbeam_channel::Receiver<Box<Message>>>>>,
+    snapshot_rx: Arc<Mutex<Option<SnapshotQueue>>>,
     broadcast: SubscriberChannels,
     deshred_broadcast_tx: broadcast::Sender<DeshredBroadcastedMessage>,
     contact_info_state: Arc<ContactInfoState>,
@@ -1077,6 +1077,30 @@ pub struct GrpcService {
     /// The shortest time between two filter changes posted for one client, from
     /// [`ConfigGrpc::filter_apply_interval`].
     filter_apply_interval: Duration,
+}
+
+/// The startup snapshot queue.
+///
+/// It releases the messages still queued when it drops from `message_queue_size`, so a client
+/// that leaves mid-snapshot does not leave the gauge above zero.
+struct SnapshotQueue {
+    rx: crossbeam_channel::Receiver<Box<Message>>,
+}
+
+impl SnapshotQueue {
+    const fn new(rx: crossbeam_channel::Receiver<Box<Message>>) -> Self {
+        Self { rx }
+    }
+
+    fn try_recv(&self) -> Result<Box<Message>, crossbeam_channel::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+impl Drop for SnapshotQueue {
+    fn drop(&mut self) {
+        metrics::message_queue_size_dec_by(self.rx.len() as i64);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1500,7 +1524,7 @@ impl GrpcService {
             ),
             blocks_meta: blocks_meta.map(Arc::new),
             subscribe_id: Arc::new(AtomicUsize::new(0)),
-            snapshot_rx: Arc::new(Mutex::new(snapshot_rx)),
+            snapshot_rx: Arc::new(Mutex::new(snapshot_rx.map(SnapshotQueue::new))),
             broadcast: broadcast.clone(),
             deshred_broadcast_tx: deshred_broadcast_tx.clone(),
             contact_info_state: Arc::clone(&contact_info_state),
@@ -1837,7 +1861,7 @@ impl GrpcService {
         mut session: ClientSession,
         stream_tx: SubscribeSender,
         mut client_rx: mpsc::UnboundedReceiver<ClientRequest<(Option<u64>, Filter)>>,
-        snapshot_rx: Option<crossbeam_channel::Receiver<Box<Message>>>,
+        snapshot_rx: Option<SnapshotQueue>,
         broadcast: SubscriberChannels,
         replay_stored_slots_tx: Option<mpsc::Sender<ReplayStoredSlotsRequest>>,
         task_tracker: TaskTracker,
@@ -2243,7 +2267,7 @@ impl GrpcService {
     async fn client_loop_snapshot(
         session: &ClientSession,
         stream_tx: SubscribeSender,
-        snapshot_rx: crossbeam_channel::Receiver<Box<Message>>,
+        snapshot_rx: SnapshotQueue,
         cancellation_token: CancellationToken,
     ) -> Result<(), ClientSnapshotReplayError> {
         info!(
@@ -3124,6 +3148,33 @@ mod tests {
         let (bank_thread, bank_thread_handle) = BankThread::spawn().unwrap();
         std::mem::forget(bank_thread_handle);
         bank_thread
+    }
+
+    /// A snapshot queue that drops with messages still in it releases them from
+    /// `message_queue_size`, so a client that leaves mid-snapshot cannot leave the gauge high.
+    #[test]
+    fn dropped_snapshot_queue_releases_message_queue_size() {
+        let before = metrics::message_queue_size();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for _ in 0..3 {
+            tx.send(Box::new(Message::Slot(Arc::new(MessageSlot {
+                slot: 1,
+                parent: None,
+                status: SlotStatus::CreatedBank,
+                dead_error: None,
+                created_at: Timestamp::from(SystemTime::now()),
+                bank_id: None,
+            }))))
+            .unwrap();
+        }
+        metrics::message_queue_size_inc_by(3);
+
+        let queue = SnapshotQueue::new(rx);
+        assert!(queue.try_recv().is_ok());
+        metrics::message_queue_size_dec();
+        drop(queue);
+
+        assert_eq!(metrics::message_queue_size(), before);
     }
 
     /// The empty request an SDK's `subscribe()` sends, and requests that only set options,
