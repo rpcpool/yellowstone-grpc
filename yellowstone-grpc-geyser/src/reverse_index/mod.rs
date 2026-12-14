@@ -45,11 +45,11 @@
 //! lagged. The owner records the reason, closes the queue behind what the queue holds, and cancels
 //! the client's cancellation token.
 
+pub mod bank_key_index;
 pub mod claimed_key_table;
 pub mod client_indexing;
 pub mod key_claim_index;
 
-pub use client_indexing::ClientIndexing;
 use {
     crate::{
         grpc::{BroadcastedMessage, SubscribeSender, SubscriberChannels},
@@ -81,6 +81,10 @@ use {
     },
     tokio_util::sync::CancellationToken,
     tonic::Status,
+};
+pub use {
+    bank_key_index::{BankKeyIndex, BankKeyIndexBuilder, HashedIndexKeys},
+    client_indexing::ClientIndexing,
 };
 
 /// The most keys an indexed filter has; one with more stays on the broadcast. It bounds one
@@ -491,7 +495,7 @@ enum IndexStep {
 ///
 /// An account carries its pubkey and its owner program. A transaction carries each of its account
 /// keys. Any other kind carries its kind's index key, except a [`Message::Block`] or a deshred
-/// message, which carry none. The live reversed index uses this list.
+/// message, which carry none. The live reversed index and [`BankKeyIndex`] use this one list.
 ///
 /// # Arguments
 ///
