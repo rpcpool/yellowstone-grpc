@@ -355,6 +355,8 @@ Accounts can be filtered by:
 
 If all fields are empty, then all accounts are broadcast. Otherwise, fields work as logical `AND` and values in arrays as logical `OR` (except values in `filters` that works as logical `AND`).
 
+An account whose owner is in the server's `owner_data_omit` list (see [Limit filters](#limit-filters)) arrives with empty `data` and with `omitted_data_len` set to the length the data had. `memcmp`, `datasize` and `token_account_state` filters do not match such an account. `account`, `owner` and `lamports` filters match it as usual. An account whose data is already empty has nothing to omit: it arrives as usual, without `omitted_data_len`.
+
 #### Transactions
 
 - `vote` — enable/disable broadcast `vote` transactions
@@ -419,7 +421,8 @@ It's possible to add limits for filters in the config. If the `filters` field is
          "account_max": 10,
          "account_reject": ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"],
          "owner_max": 10,
-         "owner_reject": ["11111111111111111111111111111111"]
+         "owner_reject": ["11111111111111111111111111111111"],
+         "owner_data_omit": []
       },
       "slots": {
          "max": 1
@@ -453,6 +456,13 @@ It's possible to add limits for filters in the config. If the `filters` field is
    }
 }
 ```
+
+`owner_reject` and `owner_data_omit` act on every account update, also during startup, before any client filter:
+
+- `owner_reject` drops the update. A client filter that names one of these owners is rejected.
+- `owner_data_omit` sends the update without its data: pubkey, lamports, owner, executable, rent epoch, write version, transaction signature and index, with `omitted_data_len` set to the data's length. An update whose data is already empty goes out as usual. Use it for programs whose account data is large and written often, when clients need only their balances. Do not list a program whose subscribers filter by data, such as SPL Token: their `memcmp`, `datasize` and `token_account_state` filters stop matching.
+
+An owner in both lists is a config error. Plugin builds without `owner_data_omit` reject a config that has the key.
 
 ### Unary gRPC methods
 

@@ -31,6 +31,7 @@ use {
     solana_pubkey::Pubkey,
     solana_signature::Signature,
     std::{
+        num::NonZeroU64,
         ops::{Deref, DerefMut},
         sync::Arc,
         time::SystemTime,
@@ -285,6 +286,7 @@ impl FilteredUpdate {
             write_version: acc.write_version,
             txn_signature: acc.txn_signature.map(|s| s.as_ref().into()),
             txn_index: acc.txn_index,
+            omitted_data_len: acc.omitted_data_len.map(NonZeroU64::get),
         }
     }
 
@@ -634,6 +636,9 @@ impl FilteredUpdateAccount {
         if let Some(value) = &account.txn_index {
             ::prost::encoding::uint64::encode(9u32, value, buf);
         }
+        if let Some(value) = account.omitted_data_len {
+            ::prost::encoding::uint64::encode(10u32, &value.get(), buf);
+        }
     }
 
     fn account_encoded_len(
@@ -687,6 +692,9 @@ impl FilteredUpdateAccount {
                 .map_or(0, |_| SIGNATURE_FIELD_ENCODED_LEN)
             + account.txn_index.map_or(0, |value| {
                 ::prost::encoding::uint64::encoded_len(9u32, &value)
+            })
+            + account.omitted_data_len.map_or(0, |value| {
+                ::prost::encoding::uint64::encoded_len(10u32, &value.get())
             })
     }
 }
@@ -1526,11 +1534,32 @@ pub mod tests {
                                     write_version,
                                     txn_signature,
                                     txn_index,
+                                    omitted_data_len: None,
                                     pre_encoded: OnceLock::new(),
                                 });
                             }
                         }
                     }
+                }
+            }
+        }
+        // Accounts sent without data (`owner_data_omit`): empty data and the original length.
+        for lamports in [0, 8123] {
+            for len in [165, 2 * 1024 * 1024] {
+                for txn_index in [None, Some(300)] {
+                    accounts.push(MessageAccountInfo {
+                        pubkey,
+                        lamports,
+                        owner,
+                        executable: false,
+                        rent_epoch: 4242,
+                        data: Bytes::new(),
+                        write_version: 1,
+                        txn_signature: Some(txn_signature),
+                        txn_index,
+                        omitted_data_len: std::num::NonZeroU64::new(len),
+                        pre_encoded: OnceLock::new(),
+                    });
                 }
             }
         }
@@ -1876,6 +1905,7 @@ pub mod tests {
                                             write_version,
                                             txn_signature,
                                             txn_index,
+                                            omitted_data_len: None,
                                             pre_encoded: OnceLock::new(),
                                         };
                                         AccountEncoder::pre_encode(&account_with);
@@ -1891,6 +1921,7 @@ pub mod tests {
                                             write_version,
                                             txn_signature,
                                             txn_index,
+                                            omitted_data_len: None,
                                             pre_encoded: OnceLock::new(),
                                         };
 

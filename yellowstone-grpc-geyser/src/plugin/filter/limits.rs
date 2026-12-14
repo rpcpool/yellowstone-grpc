@@ -80,8 +80,32 @@ pub struct FilterLimitsAccounts {
     pub owner_max: usize,
     #[serde(deserialize_with = "deserialize_pubkey_set")]
     pub owner_reject: FoldHashSet<Pubkey>,
+    /// Owners whose account updates are sent without data.
+    #[serde(deserialize_with = "deserialize_pubkey_set")]
+    pub owner_data_omit: FoldHashSet<Pubkey>,
     pub data_slice_max: usize,
     pub cuckoo_max_size: usize,
+}
+
+/// What the plugin does with an account update, by its owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerPolicy {
+    Send,
+    SendWithoutData,
+    Drop,
+}
+
+impl FilterLimitsAccounts {
+    /// `owner_reject` drops the update and `owner_data_omit` sends it without data.
+    pub fn owner_policy(&self, owner: &Pubkey) -> OwnerPolicy {
+        if self.owner_reject.contains(owner) {
+            OwnerPolicy::Drop
+        } else if self.owner_data_omit.contains(owner) {
+            OwnerPolicy::SendWithoutData
+        } else {
+            OwnerPolicy::Send
+        }
+    }
 }
 
 impl Default for FilterLimitsAccounts {
@@ -93,6 +117,7 @@ impl Default for FilterLimitsAccounts {
             account_reject: FoldHashSet::new(),
             owner_max: usize::MAX,
             owner_reject: FoldHashSet::new(),
+            owner_data_omit: FoldHashSet::new(),
             data_slice_max: usize::MAX,
             cuckoo_max_size: usize::MAX,
         }

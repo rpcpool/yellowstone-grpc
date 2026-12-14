@@ -19,6 +19,7 @@ use {
     solana_signature::Signature,
     std::{
         net::SocketAddr,
+        num::NonZeroU64,
         ops::{Deref, DerefMut},
         sync::{Arc, OnceLock},
         time::SystemTime,
@@ -194,13 +195,19 @@ pub struct MessageAccountInfo {
     pub write_version: u64,
     pub txn_signature: Option<Signature>,
     pub txn_index: Option<u64>,
+    /// Length of the data the server left out by config; `data` is then empty.
+    pub omitted_data_len: Option<NonZeroU64>,
     pub pre_encoded: OnceLock<Vec<u8>>,
 }
 
 impl MessageAccountInfo {
-    pub fn from_geyser(info: &ReplicaAccountInfoV3<'_>) -> Self {
-        let shared = info.data.to_vec();
-        let data = Bytes::from(shared);
+    /// Builds the account; with `omit_data` it keeps only the data length and copies no data.
+    pub fn from_geyser(info: &ReplicaAccountInfoV3<'_>, omit_data: bool) -> Self {
+        let (data, omitted_data_len) = if omit_data {
+            (Bytes::new(), NonZeroU64::new(info.data.len() as u64))
+        } else {
+            (Bytes::from(info.data.to_vec()), None)
+        };
         Self {
             pubkey: Pubkey::try_from(info.pubkey).expect("valid Pubkey"),
             lamports: info.lamports,
@@ -211,6 +218,7 @@ impl MessageAccountInfo {
             write_version: info.write_version,
             txn_signature: info.txn.map(|txn| *txn.signature()),
             txn_index: None,
+            omitted_data_len,
             pre_encoded: OnceLock::new(),
         }
     }
@@ -236,6 +244,7 @@ impl MessageAccount {
         slot: Slot,
         is_startup: bool,
         bank_id: Option<BankId>,
+        omit_data: bool,
     ) -> Self {
         if is_startup {
             assert!(
@@ -244,7 +253,7 @@ impl MessageAccount {
             );
         }
         Self {
-            account: MessageAccountInfo::from_geyser(info),
+            account: MessageAccountInfo::from_geyser(info, omit_data),
             slot,
             is_startup,
             bank_id,

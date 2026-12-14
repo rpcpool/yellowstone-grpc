@@ -630,9 +630,9 @@ impl FilterAccountAggregate {
         true
     }
 
-    fn match_data_lamports(&self, data: &[u8], lamports: u64) -> bool {
+    fn match_data_lamports(&self, data: &[u8], data_omitted: bool, lamports: u64) -> bool {
         if let Some(account_state) = &self.account_state {
-            if !account_state.is_match(data, lamports) {
+            if !account_state.is_match(data, data_omitted, lamports) {
                 return false;
             }
         }
@@ -662,7 +662,11 @@ impl FilterAccountAggregate {
             return None;
         }
 
-        if !self.match_data_lamports(&account.data, account.lamports) {
+        if !self.match_data_lamports(
+            &account.data,
+            account.omitted_data_len.is_some(),
+            account.lamports,
+        ) {
             return None;
         }
 
@@ -1520,19 +1524,29 @@ impl FilterAccountsState {
             && self.lamports.is_empty()
     }
 
+    /// Whether a condition reads the data, so an account sent without data cannot match.
+    const fn needs_data(&self) -> bool {
+        !self.memcmp.is_empty() || self.datasize.is_some() || self.token_account_state
+    }
+
     /// Whether an account passes every condition of this state.
     ///
     /// # Arguments
     ///
     /// * `data` - The account's data.
+    /// * `data_omitted` - Whether the server left the account's data out.
     /// * `lamports` - The account's lamports.
     ///
     /// # Returns
     ///
     /// `true` if `data` has the required size and token account state, `lamports` passes every
     /// comparison, and each memcmp's bytes are in `data` at its offset. A memcmp whose range
-    /// ends past `data`, or past the largest `usize`, does not match.
-    fn is_match(&self, data: &[u8], lamports: u64) -> bool {
+    /// ends past `data`, or past the largest `usize`, does not match. An account whose data was
+    /// left out matches only a state without memcmp, datasize or token account state.
+    fn is_match(&self, data: &[u8], data_omitted: bool, lamports: u64) -> bool {
+        if data_omitted && self.needs_data() {
+            return false;
+        }
         if matches!(self.datasize, Some(datasize) if data.len() != datasize) {
             return false;
         }
@@ -2814,6 +2828,7 @@ mod tests {
                 write_version: 1,
                 txn_signature: None,
                 txn_index: None,
+                omitted_data_len: None,
                 pre_encoded: std::sync::OnceLock::new(),
             },
             slot: 100,
@@ -4050,6 +4065,7 @@ mod account_filter_regression_tests {
             write_version: 7,
             txn_signature: has_signature.then(Signature::default),
             txn_index: None,
+            omitted_data_len: None,
             pre_encoded: OnceLock::new(),
         }
     }
@@ -4077,6 +4093,43 @@ mod account_filter_regression_tests {
             .unwrap_or_default();
         names.sort_unstable();
         names
+    }
+
+    #[test]
+    fn omitted_account_does_not_match_data_filters() {
+        let account = Pubkey::new_from_array([1; 32]);
+        let owner = Pubkey::new_from_array([4; 32]);
+        let accounts = HashMap::from([
+            ("all".to_owned(), SubscribeRequestFilterAccounts::default()),
+            (
+                "datasize".to_owned(),
+                SubscribeRequestFilterAccounts {
+                    filters: vec![datasize_filter(0)],
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let filter = Filter::new(
+            &SubscribeRequest {
+                accounts,
+                ..Default::default()
+            },
+            &FilterLimits::default(),
+            &mut tests::create_filter_names(),
+        )
+        .unwrap();
+
+        // Empty data matches `datasize(0)`; the same account sent without data must not.
+        let empty = account_info(account, owner, vec![], 100, false);
+        assert_eq!(sorted_matches(&filter, empty), ["all", "datasize"]);
+        let omitted = crate::plugin::filter::fixtures::omitted(account_info(
+            account,
+            owner,
+            vec![7; 165],
+            100,
+            false,
+        ));
+        assert_eq!(sorted_matches(&filter, omitted), ["all"]);
     }
 
     #[test]
@@ -4751,7 +4804,11 @@ mod parity_oracle {
 
             let mut data = FoldHashSet::default();
             for (name, account_state) in self.state_check.iter() {
-                if account_state.is_match(&account.data, account.lamports) {
+                if account_state.is_match(
+                    &account.data,
+                    account.omitted_data_len.is_some(),
+                    account.lamports,
+                ) {
                     data.insert(name.as_ref());
                 }
             }
@@ -5606,10 +5663,10 @@ mod filter_kind_coverage {
                 memcmp: vec![(offset, vec![7, 7, 7])],
                 ..Default::default()
             };
-            assert!(!state.is_match(&data, 1_000_000), "offset {offset}");
+            assert!(!state.is_match(&data, false, 1_000_000), "offset {offset}");
         }
         let state = FilterAccountsState::new(&memcmp(79)).unwrap();
-        assert!(state.is_match(&data, 1_000_000));
+        assert!(state.is_match(&data, false, 1_000_000));
     }
 
     #[test]

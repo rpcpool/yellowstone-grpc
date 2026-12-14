@@ -163,6 +163,10 @@ lazy_static::lazy_static! {
         &["event"]
     ).unwrap();
 
+    static ref GEYSER_ACCOUNT_DATA_OMITTED: IntCounter = IntCounter::new(
+        "yellowstone_grpc_geyser_account_data_omitted_total", "Number of account updates sent without data due to owner_data_omit"
+    ).unwrap();
+
     static ref GEYSER_BLOCK_MISMATCH_TRANSACTION: IntCounter = IntCounter::new(
         "yellowstone_grpc_geyser_block_mismatch_transaction", "Number of block mismatch transactions encountered in the plugin"
     ).unwrap();
@@ -282,6 +286,7 @@ impl PrometheusService {
             register!(GRPC_SUBSCRIPTION_LIMIT_EXCEEDED);
             register!(GRPC_SERVICE_OUTBOUND_BYTES);
             register!(GEYSER_EVENT_DROPPED);
+            register!(GEYSER_ACCOUNT_DATA_OMITTED);
             register!(GEYSER_BLOCK_MISMATCH_TRANSACTION);
             register!(GEYSER_UNTRACK_SLOT_EVENT_DROPPED);
             register!(IP_CONNCUR_RATE_LIMIT_EXCEEDED);
@@ -477,6 +482,10 @@ pub fn incr_geyser_event_dropped<S: AsRef<str>>(event: S) {
     GEYSER_EVENT_DROPPED
         .with_label_values(&[event.as_ref()])
         .inc();
+}
+
+pub fn incr_geyser_account_data_omitted() {
+    GEYSER_ACCOUNT_DATA_OMITTED.inc();
 }
 
 pub fn incr_geyser_block_mismatch_transaction() {
@@ -757,6 +766,7 @@ pub fn reset_metrics() {
     PRE_ENCODED_CACHE_MISS.reset();
 
     GEYSER_EVENT_DROPPED.reset();
+    GEYSER_ACCOUNT_DATA_OMITTED.reset();
     GEYSER_BLOCK_MISMATCH_TRANSACTION.reset();
     GEYSER_UNTRACK_SLOT_EVENT_DROPPED.reset();
 

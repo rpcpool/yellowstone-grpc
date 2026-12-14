@@ -10,6 +10,12 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+### Features
+
+- plugin: `owner_data_omit` in `grpc.filter_limits.accounts` lists owners whose account updates go out without data. The plugin keeps the update (pubkey, lamports, owner, executable, rent epoch, write version, transaction signature and index) and copies no data. It sets `omitted_data_len` to the data's length. `memcmp`, `datasize` and `token_account_state` filters do not match such an account; `account`, `owner` and `lamports` filters match it as usual. An update whose data is already empty goes out as usual. It applies during startup too, like `owner_reject`. An owner in both lists is a config error. The new counter `yellowstone_grpc_geyser_account_data_omitted_total` counts these updates. Earlier builds reject the key.
+- plugin: `FilterLimitsAccounts::owner_policy` returns what the plugin does with an owner's updates (`OwnerPolicy::Send`, `SendWithoutData` or `Drop`), for plugins built on this crate. Breaking for such plugins: `MessageAccountInfo` has a new field `omitted_data_len`, and `MessageAccount::from_geyser` and `MessageAccountInfo::from_geyser` take an `omit_data` argument.
+- proto: `SubscribeUpdateAccountInfo` has an optional `omitted_data_len` (10), set only when the server left non-empty data out by `owner_data_omit`. Rust code that builds `SubscribeUpdateAccountInfo` with a struct literal must add the field.
+
 # 2026-12-09
 
 - yellowstone-grpc-geyser 18.0.0

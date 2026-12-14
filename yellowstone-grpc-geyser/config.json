@@ -53,6 +53,7 @@
         "account_reject": ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"],
         "owner_max": 10,
         "owner_reject": ["11111111111111111111111111111111"],
+        "owner_data_omit": [],
         "data_slice_max": 2
       },
       "slots": {
