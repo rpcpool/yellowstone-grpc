@@ -10,6 +10,10 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+### Fixes
+
+- examples: the TypeScript example builds again against `@triton-one/yellowstone-grpc` 10.1.0. Its subscribe requests set the required `blockFooter`, and `--autoreconnect` now subscribes with `subscribeWithReconnect()`, logs `Disconnected` events, and takes `--autoreconnect-policy` and `--autoreconnect-slots-behind` in place of the removed `--autoreconnect-slot-retention`. Before, `--autoreconnect` used `subscribe()`, which never reconnects. The example README and the client README's compressed filter example match the new API.
+
 # 2026-12-09
 
 - yellowstone-grpc-geyser 18.0.0

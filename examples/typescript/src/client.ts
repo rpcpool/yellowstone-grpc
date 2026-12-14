@@ -1,3 +1,4 @@
+import type { Duplex } from "node:stream";
 import { inspect } from "node:util";
 import type { Argv } from "yargs";
 import Client, {
@@ -7,12 +8,16 @@ import Client, {
   SubscribeRequest,
   SubscribeRequestFilterAccountsFilter,
   SubscribeRequestFilterAccountsFilterLamports,
+  SubscribeUpdate,
   TokenAccountExpansionControlFlag,
   txDeshredEncode,
   txEncode,
   txErrDecode,
 } from "@triton-one/yellowstone-grpc";
-import type { ReconnectOptions } from "@triton-one/yellowstone-grpc";
+import type {
+  ReconnectEvent,
+  ReconnectOptions,
+} from "@triton-one/yellowstone-grpc";
 
 type CliArgs = {
   _: Array<string | number>;
@@ -23,7 +28,8 @@ type CliArgs = {
   autoreconnectInitialIntervalMs: number;
   autoreconnectMultiplier: number;
   autoreconnectMaxRetries: number;
-  autoreconnectSlotRetention: number;
+  autoreconnectPolicy: "Replay" | "NoReplay";
+  autoreconnectSlotsBehind: number;
   blockhash?: string;
   accounts: boolean;
   accountsAccount: string[];
@@ -164,13 +170,13 @@ function buildReconnectOptions(args: CliArgs): ReconnectOptions | undefined {
   }
 
   return {
-    enabled: true,
     backoff: {
       initialIntervalMs: args.autoreconnectInitialIntervalMs,
       multiplier: args.autoreconnectMultiplier,
       maxRetries: args.autoreconnectMaxRetries,
     },
-    slotRetention: args.autoreconnectSlotRetention,
+    policy: args.autoreconnectPolicy,
+    slotsBehind: args.autoreconnectSlotsBehind,
   };
 }
 
@@ -241,6 +247,7 @@ function buildSubscribeRequest(args: CliArgs): BuiltSubscribeRequest {
     entry: {},
     blocks: {},
     blocksMeta: {},
+    blockFooter: {},
     commitment: parseCommitmentLevel(args.commitment),
     accountsDataSlice: [],
     ping: undefined,
@@ -443,11 +450,33 @@ async function subscribeCommand(client: Client, args: CliArgs) {
   const { request, accountCompressedFilter, transactionCompressedFilter } =
     buildSubscribeRequest(args);
 
-  // Subscribe for events. When auto-reconnect is enabled, pass the initial
-  // request at stream creation so reconnects can resume that subscription.
-  const stream = args.autoreconnect
-    ? await client.subscribe(request)
-    : await client.subscribe();
+  // Subscribe for events. Only `subscribeWithReconnect()` reconnects: it
+  // sends the initial request when the stream opens, resumes that
+  // subscription after every reconnect, and yields `ReconnectEvent`s.
+  // A plain `subscribe()` stream yields `SubscribeUpdate`s and never
+  // reconnects.
+  let stream: Duplex;
+  if (args.autoreconnect) {
+    const reconnectStream = await client.subscribeWithReconnect(request);
+    reconnectStream.on("data", (event: ReconnectEvent) => {
+      if (event.type === "Update") {
+        handleUpdate(event.update);
+      } else {
+        // The connection dropped. Updates already received for
+        // `partialBanks` are incomplete; with the "Replay" policy the
+        // stream resends banks from `replayFromSlot`.
+        console.log("disconnected", {
+          partialBanks: event.partialBanks,
+          replayFromSlot: event.replayFromSlot,
+        });
+      }
+    });
+    stream = reconnectStream;
+  } else {
+    const plainStream = await client.subscribe();
+    plainStream.on("data", handleUpdate);
+    stream = plainStream;
+  }
 
   // Create `error` / `end` handler
   const streamClosed = new Promise<void>((resolve, reject) => {
@@ -464,7 +493,7 @@ async function subscribeCommand(client: Client, args: CliArgs) {
   });
 
   // Handle updates
-  stream.on("data", (data) => {
+  function handleUpdate(data: SubscribeUpdate) {
     if (
       transactionCompressedFilter &&
       args.transactionsTokenAccounts === undefined &&
@@ -486,7 +515,7 @@ async function subscribeCommand(client: Client, args: CliArgs) {
     }
 
     if (
-      data.transaction &&
+      data.transaction?.transaction &&
       (args.transactionsParsed || args.transactionsDecodeErr)
     ) {
       const slot = data.transaction.slot;
@@ -497,7 +526,7 @@ async function subscribeCommand(client: Client, args: CliArgs) {
           `TX filters: ${data.filters}, slot#${slot}, tx: ${JSON.stringify(tx)}`,
         );
       }
-      if (message.meta.err && args.transactionsDecodeErr) {
+      if (message.meta?.err && args.transactionsDecodeErr) {
         const err = txErrDecode.decode(message.meta.err.err);
         console.log(
           `TX filters: ${data.filters}, slot#${slot}, err: ${inspect(err)}}`,
@@ -514,9 +543,9 @@ async function subscribeCommand(client: Client, args: CliArgs) {
     }
 
     console.log("data", data);
-  });
+  }
 
-  // Send subscribe request
+  // Send subscribe request (`subscribeWithReconnect()` already sent it)
   if (!args.autoreconnect) {
     await new Promise<void>((resolve, reject) => {
       stream.write(request, (err) => {
@@ -630,7 +659,8 @@ async function parseCommandLineArgs(): Promise<CliArgs> {
       },
       autoreconnect: {
         default: false,
-        describe: "enable auto-reconnect for standard subscribe streams",
+        describe:
+          "subscribe with subscribeWithReconnect() so the stream reconnects",
         type: "boolean",
       },
       "autoreconnect-initial-interval-ms": {
@@ -645,12 +675,17 @@ async function parseCommandLineArgs(): Promise<CliArgs> {
       },
       "autoreconnect-max-retries": {
         default: 3,
-        describe: "auto-reconnect retry count per reconnect attempt",
+        describe: "auto-reconnect reconnects in a row before the stream fails",
         type: "number",
       },
-      "autoreconnect-slot-retention": {
-        default: 250,
-        describe: "slots retained for auto-reconnect deduplication",
+      "autoreconnect-policy": {
+        default: "Replay",
+        describe: "where a reconnect resumes: replay missed slots or live tip",
+        choices: ["Replay", "NoReplay"],
+      },
+      "autoreconnect-slots-behind": {
+        default: 0,
+        describe: "with Replay, slots before the last confirmed slot to replay",
         type: "number",
       },
     })

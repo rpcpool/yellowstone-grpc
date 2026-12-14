@@ -63,7 +63,7 @@ npm start -- --endpoint http://sg131.rpcpool.wg:10000 \
 
 ### subscribe with auto-reconnect
 
-Auto-reconnect is opt-in and applies to standard `subscribe` streams. It reconnects after recoverable stream failures, replays from the last completed slot checkpoint, and deduplicates replayed updates before they reach the TypeScript stream.
+Auto-reconnect is opt-in. With `--autoreconnect`, the example subscribes through `subscribeWithReconnect()`, which reconnects after recoverable stream failures and, with the default `Replay` policy, replays from `slotsBehind` slots before the last confirmed slot it saw. Replayed banks can repeat updates you already received, so handle duplicates. Plain `subscribe()` streams never reconnect.
 
 ```shell
 npm start -- --endpoint https://api.rpcpool.com \
@@ -73,7 +73,7 @@ npm start -- --endpoint https://api.rpcpool.com \
   --slots
 ```
 
-Backoff and slot retention can be configured from the example CLI:
+Backoff and the replay policy can be configured from the example CLI:
 
 ```shell
 npm start -- --endpoint https://api.rpcpool.com \
@@ -82,32 +82,35 @@ npm start -- --endpoint https://api.rpcpool.com \
   --autoreconnect-initial-interval-ms 100 \
   --autoreconnect-multiplier 2 \
   --autoreconnect-max-retries 10 \
-  --autoreconnect-slot-retention 250 \
+  --autoreconnect-policy Replay \
+  --autoreconnect-slots-behind 0 \
   subscribe \
   --slots
 ```
 
-The same setup in application code passes reconnect options as the fourth `Client` constructor argument. Passing the request to `subscribe(request)` sends the initial subscription when the stream opens.
+The same setup in application code passes reconnect options as the fourth `Client` constructor argument and opens the stream with `subscribeWithReconnect(request)`. It sends the initial subscription when the stream opens and again after every reconnect. The stream yields `ReconnectEvent`s: `Update` wraps a `SubscribeUpdate`, and `Disconnected` lists the banks you received only in part.
 
 ```ts
+import Client, { ReconnectEvent } from "@triton-one/yellowstone-grpc";
+
 const client = new Client(
   "https://api.rpcpool.com",
   "<token>",
   { grpcMaxDecodingMessageSize: 64 * 1024 * 1024 },
   {
-    enabled: true,
     backoff: {
       initialIntervalMs: 100,
       multiplier: 2,
       maxRetries: 10,
     },
-    slotRetention: 250,
+    policy: "Replay",
+    slotsBehind: 0,
   },
 );
 
 await client.connect();
 
-const stream = await client.subscribe({
+const stream = await client.subscribeWithReconnect({
   accounts: {},
   slots: { client: { filterByCommitment: false } },
   transactions: {},
@@ -115,13 +118,22 @@ const stream = await client.subscribe({
   entry: {},
   blocks: {},
   blocksMeta: {},
+  blockFooter: {},
   accountsDataSlice: [],
   commitment: undefined,
   ping: undefined,
 });
+
+stream.on("data", (event: ReconnectEvent) => {
+  if (event.type === "Update") {
+    console.log("data", event.update);
+  } else {
+    console.log("disconnected", event.partialBanks, event.replayFromSlot);
+  }
+});
 ```
 
-If reconnect options are omitted, the client keeps the original non-reconnecting behavior. `subscribeDeshred` is not covered by auto-reconnect.
+Reconnect options apply only to `subscribeWithReconnect()`: `subscribe()` and `subscribeDeshred()` never reconnect. See [Reconnecting subscriptions](../../yellowstone-grpc-client-nodejs/README.md#reconnecting-subscriptions) for how replay, duplicates, and partial banks work.
 
 ### subscribe to slot updates, commitment processed
 

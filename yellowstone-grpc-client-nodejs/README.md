@@ -120,6 +120,7 @@ const request: SubscribeRequest = {
   transactionsStatus: {},
   blocks: {},
   blocksMeta: {},
+  blockFooter: {},
   entry: {},
   accountsDataSlice: [],
 };
