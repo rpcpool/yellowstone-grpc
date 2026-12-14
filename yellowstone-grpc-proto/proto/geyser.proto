@@ -224,6 +224,9 @@ message SubscribeUpdateAccountInfo {
   // Block index of the causing transaction, as SubscribeUpdateTransactionInfo.index.
   // Unset when no transaction caused the write or the validator does not report it.
   optional uint64 txn_index = 9;
+  // Set when the server left non-empty data out by config (`owner_data_omit`): its length.
+  // `data` is then empty, and `memcmp`, `datasize` and `token_account_state` filters do not match.
+  optional uint64 omitted_data_len = 10;
 }
 
 message SubscribeUpdateSlot {

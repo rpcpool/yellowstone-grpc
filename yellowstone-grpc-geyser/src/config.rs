@@ -51,9 +51,22 @@ pub struct Config {
 
 impl Config {
     fn load_from_str(config: &str) -> PluginResult<Self> {
-        serde_json::from_str(config).map_err(|error| GeyserPluginError::ConfigFileReadError {
-            msg: error.to_string(),
-        })
+        let config: Self = serde_json::from_str(config).map_err(|error| {
+            GeyserPluginError::ConfigFileReadError {
+                msg: error.to_string(),
+            }
+        })?;
+        let accounts = &config.grpc.filter_limits.accounts;
+        if let Some(owner) = accounts
+            .owner_reject
+            .intersection(&accounts.owner_data_omit)
+            .next()
+        {
+            return Err(GeyserPluginError::ConfigFileReadError {
+                msg: format!("owner {owner} is in both owner_reject and owner_data_omit"),
+            });
+        }
+        Ok(config)
     }
 
     pub fn load_from_file<P: AsRef<Path>>(file: P) -> PluginResult<Self> {

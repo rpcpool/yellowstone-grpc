@@ -98,6 +98,9 @@ impl AccountEncoder {
         if let Some(value) = &account.txn_index {
             ::prost::encoding::uint64::encode(9u32, value, &mut buf);
         }
+        if let Some(value) = account.omitted_data_len {
+            ::prost::encoding::uint64::encode(10u32, &value.get(), &mut buf);
+        }
 
         if account.pre_encoded.set(buf).is_err() {
             metrics::pre_encoded_cache_miss("account");
@@ -142,6 +145,9 @@ impl AccountEncoder {
                 .map_or(0, |_| SIGNATURE_FIELD_ENCODED_LEN)
             + account.txn_index.map_or(0, |value| {
                 ::prost::encoding::uint64::encoded_len(9u32, &value)
+            })
+            + account.omitted_data_len.map_or(0, |value| {
+                ::prost::encoding::uint64::encoded_len(10u32, &value.get())
             })
     }
 }

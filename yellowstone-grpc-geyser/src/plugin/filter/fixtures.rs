@@ -15,6 +15,7 @@ use {
     solana_signature::Signature,
     solana_transaction::versioned::VersionedTransaction,
     std::{
+        num::NonZeroU64,
         sync::{Arc, OnceLock},
         time::Duration,
     },
@@ -93,8 +94,16 @@ pub fn account_info(
         write_version: 7,
         txn_signature,
         txn_index: None,
+        omitted_data_len: None,
         pre_encoded: OnceLock::new(),
     }
+}
+
+/// The account as the plugin sends it when its owner is in `owner_data_omit`.
+pub fn omitted(mut account: MessageAccountInfo) -> MessageAccountInfo {
+    account.omitted_data_len = NonZeroU64::new(account.data.len() as u64);
+    account.data = Bytes::new();
+    account
 }
 
 pub fn message_account(account: MessageAccountInfo) -> Arc<MessageAccount> {

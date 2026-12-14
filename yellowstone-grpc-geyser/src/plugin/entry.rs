@@ -5,9 +5,11 @@ use {
         contact_info::ContactInfoNotification,
         file_watcher::FileWatcher,
         grpc::GrpcService,
-        metrics::{self, incr_geyser_event_dropped, PrometheusService},
+        metrics::{
+            self, incr_geyser_account_data_omitted, incr_geyser_event_dropped, PrometheusService,
+        },
         plugin::{
-            filter::limits::FilterLimits,
+            filter::limits::{FilterLimits, OwnerPolicy},
             message::{
                 ContactInfoMessage, Message, MessageAccount, MessageBlockFooter, MessageBlockMeta,
                 MessageContactInfo, MessageContactInfoRemoved, MessageDeshredTransaction,
@@ -19,7 +21,7 @@ use {
         version::VERSION,
     },
     agave_geyser_plugin_interface::geyser_plugin_interface::{
-        GeyserPlugin, GeyserPluginError, ReplicaAccountInfoVersions,
+        GeyserPlugin, GeyserPluginError, ReplicaAccountInfoV3, ReplicaAccountInfoVersions,
         ReplicaBlockFooterInfoVersions, ReplicaBlockInfoVersions, ReplicaContactInfoVersions,
         ReplicaDeshredTransactionInfoVersions, ReplicaDeshredUpdateParentInfoVersions,
         ReplicaEntryInfoVersions, ReplicaEntryUpdateParentInfoVersions,
@@ -71,6 +73,25 @@ pub struct PluginInner {
 }
 
 impl PluginInner {
+    /// `None` drops the account, `Some(true)` sends it without data, `Some(false)` sends it
+    /// whole. Applies during startup too. Empty data has nothing to omit, so it goes whole.
+    fn account_data_policy(&self, account: &ReplicaAccountInfoV3<'_>) -> Option<bool> {
+        let Ok(owner) = Pubkey::try_from(account.owner) else {
+            return Some(false);
+        };
+        match self.filter_limits.accounts.owner_policy(&owner) {
+            OwnerPolicy::Drop => {
+                incr_geyser_event_dropped("account");
+                None
+            }
+            OwnerPolicy::SendWithoutData if !account.data.is_empty() => {
+                incr_geyser_account_data_omitted();
+                Some(true)
+            }
+            OwnerPolicy::SendWithoutData | OwnerPolicy::Send => Some(false),
+        }
+    }
+
     // Sends messages to the geyser_loop
     fn send_message(&self, message: Message) {
         if self.grpc_channel.send(message).is_ok() {
@@ -295,17 +316,13 @@ impl GeyserPlugin for Plugin {
                 }
             };
 
-            if let Ok(owner) = Pubkey::try_from(account.owner) {
-                // Drop accounts from owners in the drop list, even during startup.
-                if inner.filter_limits.accounts.owner_reject.contains(&owner) {
-                    incr_geyser_event_dropped("account");
-                    return Ok(());
-                }
-            }
+            let Some(omit_data) = inner.account_data_policy(account) else {
+                return Ok(());
+            };
 
             if let Some(channel) = inner.snapshot_channel.lock().unwrap().as_ref() {
                 let message = Message::Account(Arc::new(MessageAccount::from_geyser(
-                    account, slot, true, None,
+                    account, slot, true, None, omit_data,
                 )));
                 match channel.send(Box::new(message)) {
                     Ok(()) => metrics::message_queue_size_inc(),
@@ -341,19 +358,16 @@ impl GeyserPlugin for Plugin {
                 }
             };
 
-            if let Ok(owner) = Pubkey::try_from(account.owner) {
-                // Drop accounts from owners in the drop list, even during startup.
-                if inner.filter_limits.accounts.owner_reject.contains(&owner) {
-                    incr_geyser_event_dropped("account");
-                    return Ok(());
-                }
-            }
+            let Some(omit_data) = inner.account_data_policy(account) else {
+                return Ok(());
+            };
 
             let message = Message::Account(Arc::new(MessageAccount::from_geyser(
                 account,
                 slot,
                 false,
                 Some(bank_id),
+                omit_data,
             )));
             inner.send_message(message);
             Ok(())
