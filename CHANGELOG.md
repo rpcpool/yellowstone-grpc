@@ -10,6 +10,14 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+# 2026-12-15
+
+- yellowstone-grpc-geyser 18.0.2
+
+### Misc
+
+- plugin: `yellowstone_grpc_geyser_program_buffer_update_sent_total` counts, by `subscriber_id`, the program buffer account updates sent to `Subscribe` clients, live or in a `from_slot` replay. A program buffer is an account of the upgradeable BPF loader in the `Buffer` state, which a program deploy or upgrade writes in chunks, each chunk an update that carries the whole buffer. It does not count a buffer inside a block update, or one sent in the startup snapshot.
+
 # 2026-12-14
 
 - yellowstone-grpc-geyser 18.0.1

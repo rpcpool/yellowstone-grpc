@@ -319,6 +319,9 @@ pub struct IndexedSubscriber {
     disconnect_reason: Arc<OnceLock<&'static str>>,
     /// The sent-updates counter of the client's subscriber id, shared by every client with that id.
     message_sent_counter: IntCounter,
+    /// The sent program buffer updates counter of the client's subscriber id, shared by every
+    /// client with that id.
+    program_buffer_update_sent_counter: IntCounter,
 }
 
 impl IndexedSubscriber {
@@ -329,7 +332,9 @@ impl IndexedSubscriber {
     ///
     /// * `session_id` - The client's session id.
     /// * `subscriber_id` - The subscriber id whose [`metrics::grpc_message_sent_counter`] the
-    ///   indexed subscriber bumps for each queued update.
+    ///   indexed subscriber bumps for each queued update, and whose
+    ///   [`metrics::program_buffer_update_sent_counter`] it bumps for each queued program buffer
+    ///   update.
     /// * `stream_tx` - The client's Subscribe queue.
     /// * `cancellation_token` - The client's cancellation token.
     ///
@@ -350,6 +355,9 @@ impl IndexedSubscriber {
             cancellation_token: cancellation_token.clone(),
             disconnect_reason: Arc::default(),
             message_sent_counter: metrics::grpc_message_sent_counter(subscriber_id),
+            program_buffer_update_sent_counter: metrics::program_buffer_update_sent_counter(
+                subscriber_id,
+            ),
         }
     }
 
@@ -363,7 +371,7 @@ impl IndexedSubscriber {
     /// # Returns
     ///
     /// The copy, which shares this indexed subscriber's queue, cancellation token, disconnect
-    /// reason and message sent counter.
+    /// reason and sent counters.
     pub fn with_filter(&self, client_filter: &Arc<Filter>, index_keys: &Arc<[IndexKey]>) -> Self {
         Self {
             client_filter: Arc::clone(client_filter),
@@ -415,7 +423,12 @@ impl IndexedSubscriber {
         .map_err(|_| DeliveryFailure::Panicked)?;
         for filtered_update in filtered_updates {
             match self.stream_tx.try_send(Ok(filtered_update)) {
-                Ok(()) => self.message_sent_counter.inc(),
+                Ok(()) => {
+                    self.message_sent_counter.inc();
+                    if delivered_message.is_program_buffer_update() {
+                        self.program_buffer_update_sent_counter.inc();
+                    }
+                }
                 Err(TrySendError::Full(_)) => return Err(DeliveryFailure::Full),
                 Err(TrySendError::Closed(_)) => return Err(DeliveryFailure::Closed),
             }
@@ -1268,5 +1281,127 @@ fn drain_into_subscriber(
             Err(TryRecvError::Empty | TryRecvError::Closed) => return Ok(()),
             Err(TryRecvError::Lagged(_)) => return Err(DeliveryFailure::Lagged),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{
+            plugin::{
+                filter::{
+                    fixtures,
+                    limits::FilterLimits,
+                    message::{FilteredUpdate, WeightScales},
+                    name::FilterNames,
+                },
+                message::BPF_LOADER_UPGRADEABLE_ID,
+            },
+            util::stream::{load_aware_channel, LoadAwareReceiver},
+        },
+        tonic::Result as TonicResult,
+        yellowstone_grpc_proto::prelude::{SubscribeRequest, SubscribeRequestFilterAccounts},
+    };
+
+    /// An indexed subscriber of `subscriber_id` whose filter takes every account `owner` owns,
+    /// with a Subscribe queue that holds `queued_update_capacity` such accounts.
+    fn subscriber_to_accounts_of(
+        subscriber_id: &str,
+        owner: Pubkey,
+        queued_update_capacity: usize,
+    ) -> (
+        IndexedSubscriber,
+        LoadAwareReceiver<TonicResult<FilteredUpdate>>,
+    ) {
+        let request = SubscribeRequest {
+            accounts: std::collections::HashMap::from([(
+                "by-owner".to_owned(),
+                SubscribeRequestFilterAccounts {
+                    owner: vec![owner.to_string()],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let mut filter_names = FilterNames::new(64, 1024, Duration::from_secs(1));
+        let client_filter =
+            Arc::new(Filter::new(&request, &FilterLimits::default(), &mut filter_names).unwrap());
+        let index_keys: Arc<[IndexKey]> = client_filter
+            .index_keys()
+            .expect("an indexable filter")
+            .into();
+        // With these scales every account update weighs 1, whatever its data.
+        let weight_scales = WeightScales {
+            account_data_unit: 0,
+            filter_name_data_unit: 0,
+            ..WeightScales::default()
+        };
+        let (stream_tx, stream_rx) = load_aware_channel(queued_update_capacity, weight_scales);
+        let subscriber_template =
+            IndexedSubscriber::new(0, subscriber_id, &stream_tx, &CancellationToken::new());
+        (
+            subscriber_template.with_filter(&client_filter, &index_keys),
+            stream_rx,
+        )
+    }
+
+    fn loader_account(loader_state_tag: u32) -> Message {
+        Message::Account(fixtures::loader_message_account(
+            Pubkey::new_from_array([7; 32]),
+            loader_state_tag,
+        ))
+    }
+
+    #[test]
+    fn queued_program_buffer_update_is_counted_under_its_subscriber_id() {
+        let subscriber_id = "reverse-index-program-buffer-counted";
+        let (indexed_subscriber, _stream_rx) =
+            subscriber_to_accounts_of(subscriber_id, BPF_LOADER_UPGRADEABLE_ID, 16);
+        let buffer_updates_sent = metrics::program_buffer_update_sent_counter(subscriber_id);
+        let updates_sent = metrics::grpc_message_sent_counter(subscriber_id);
+
+        let buffer = loader_account(fixtures::LOADER_BUFFER_STATE_TAG);
+        assert!(indexed_subscriber.queue_updates(&buffer).is_ok());
+        assert!(indexed_subscriber.queue_updates(&buffer).is_ok());
+        assert_eq!(buffer_updates_sent.get(), 2);
+
+        // A program is the loader's account too, and is sent, but is no buffer.
+        let program = loader_account(fixtures::LOADER_PROGRAM_STATE_TAG);
+        assert!(indexed_subscriber.queue_updates(&program).is_ok());
+        assert_eq!(buffer_updates_sent.get(), 2);
+        assert_eq!(updates_sent.get(), 3);
+    }
+
+    #[test]
+    fn program_buffer_update_the_filter_drops_is_not_counted() {
+        let subscriber_id = "reverse-index-program-buffer-filtered-out";
+        let (indexed_subscriber, _stream_rx) =
+            subscriber_to_accounts_of(subscriber_id, Pubkey::new_from_array([3; 32]), 16);
+
+        let buffer = loader_account(fixtures::LOADER_BUFFER_STATE_TAG);
+        assert!(indexed_subscriber.queue_updates(&buffer).is_ok());
+        // Nothing was queued for the client, so nothing is counted.
+        assert_eq!(metrics::grpc_message_sent_counter(subscriber_id).get(), 0);
+        assert_eq!(
+            metrics::program_buffer_update_sent_counter(subscriber_id).get(),
+            0
+        );
+    }
+
+    #[test]
+    fn program_buffer_update_that_finds_the_queue_full_is_not_counted() {
+        let subscriber_id = "reverse-index-program-buffer-queue-full";
+        let (indexed_subscriber, _stream_rx) =
+            subscriber_to_accounts_of(subscriber_id, BPF_LOADER_UPGRADEABLE_ID, 1);
+        let buffer_updates_sent = metrics::program_buffer_update_sent_counter(subscriber_id);
+
+        let buffer = loader_account(fixtures::LOADER_BUFFER_STATE_TAG);
+        assert!(indexed_subscriber.queue_updates(&buffer).is_ok());
+        assert!(matches!(
+            indexed_subscriber.queue_updates(&buffer),
+            Err(DeliveryFailure::Full)
+        ));
+        assert_eq!(buffer_updates_sent.get(), 1);
     }
 }

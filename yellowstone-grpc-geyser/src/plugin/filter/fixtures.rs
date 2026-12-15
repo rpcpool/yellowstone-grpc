@@ -5,6 +5,7 @@ use {
         message::{
             MessageAccount, MessageAccountInfo, MessageBlock, MessageBlockFooter, MessageBlockMeta,
             MessageEntry, MessageSlot, MessageTransaction, MessageTransactionInfo, SlotStatus,
+            BPF_LOADER_UPGRADEABLE_ID,
         },
     },
     bytes::Bytes,
@@ -108,6 +109,25 @@ pub fn message_account(account: MessageAccountInfo) -> Arc<MessageAccount> {
 
 pub fn simple_message_account(pubkey: Pubkey, owner: Pubkey) -> Arc<MessageAccount> {
     message_account(account_info(pubkey, owner, Vec::new(), 1000, None))
+}
+
+/// The bincode tag of `UpgradeableLoaderState::Buffer`, for [`loader_message_account`].
+pub const LOADER_BUFFER_STATE_TAG: u32 = 1;
+/// The bincode tag of `UpgradeableLoaderState::Program`, for [`loader_message_account`].
+pub const LOADER_PROGRAM_STATE_TAG: u32 = 2;
+
+/// An account of the upgradeable BPF loader in the state `loader_state_tag`: the tag, then 33
+/// bytes, which are a buffer's authority or most of a program's program data address.
+pub fn loader_message_account(pubkey: Pubkey, loader_state_tag: u32) -> Arc<MessageAccount> {
+    let mut data = loader_state_tag.to_le_bytes().to_vec();
+    data.extend_from_slice(&[9; 33]);
+    message_account(account_info(
+        pubkey,
+        BPF_LOADER_UPGRADEABLE_ID,
+        data,
+        1000,
+        None,
+    ))
 }
 
 pub fn message_slot(slot: u64, status: SlotStatus) -> MessageSlot {
