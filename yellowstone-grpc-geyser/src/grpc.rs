@@ -2068,10 +2068,13 @@ impl GrpcService {
                     };
 
                     for message in messages.iter() {
-                        for message in session.filter.get_updates(message, Some(commitment)) {
-                            match stream_tx.try_send(Ok(message)) {
+                        for filtered_update in session.filter.get_updates(message, Some(commitment)) {
+                            match stream_tx.try_send(Ok(filtered_update)) {
                                 Ok(()) => {
                                     metrics::incr_grpc_message_sent_counter(&session.subscriber_id);
+                                    if message.is_program_buffer_update() {
+                                        metrics::incr_program_buffer_update_sent(&session.subscriber_id);
+                                    }
                                 }
                                 Err(TrySendError::Full(_)) => {
                                     error!("client #{}: lagged to send an update", session.subscriber_id);
@@ -2274,6 +2277,9 @@ impl GrpcService {
                 match sent {
                     Ok(Ok(())) => {
                         metrics::incr_grpc_message_sent_counter(&session.subscriber_id);
+                        if message.is_program_buffer_update() {
+                            metrics::incr_program_buffer_update_sent(&session.subscriber_id);
+                        }
                     }
                     Ok(Err(SendError(_))) => {
                         error!("client #{}: stream closed", session.subscriber_id);
@@ -3158,7 +3164,7 @@ mod tests {
                     name::{FilterName, FilterNames},
                     Filter, FilterAccountsDataSlice,
                 },
-                message::{MessageSlot, MessageTransaction},
+                message::{MessageSlot, MessageTransaction, BPF_LOADER_UPGRADEABLE_ID},
             },
             util::stream::load_aware_channel,
         },
@@ -3167,8 +3173,8 @@ mod tests {
         solana_signature::Signature,
         std::time::{Instant, SystemTime},
         yellowstone_grpc_proto::prelude::{
-            SubscribeRequest, SubscribeRequestAccountsDataSlice, SubscribeRequestFilterBlocks,
-            SubscribeRequestFilterSlots,
+            SubscribeRequest, SubscribeRequestAccountsDataSlice, SubscribeRequestFilterAccounts,
+            SubscribeRequestFilterBlocks, SubscribeRequestFilterSlots,
         },
     };
 
@@ -3880,6 +3886,132 @@ mod tests {
             .await
             .expect("client loop ends once the client leaves")
             .unwrap();
+    }
+
+    /// A filter that takes every account the upgradeable BPF loader owns.
+    fn create_filter_with_loader_accounts() -> Filter {
+        fixtures::filter_from_request(&SubscribeRequest {
+            accounts: HashMap::from([(
+                "loader".to_owned(),
+                SubscribeRequestFilterAccounts {
+                    owner: vec![BPF_LOADER_UPGRADEABLE_ID.to_string()],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        })
+    }
+
+    /// Two program buffer updates with a program update between them, all three accounts of the
+    /// upgradeable BPF loader.
+    fn loader_account_messages() -> Vec<Message> {
+        [
+            fixtures::LOADER_BUFFER_STATE_TAG,
+            fixtures::LOADER_PROGRAM_STATE_TAG,
+            fixtures::LOADER_BUFFER_STATE_TAG,
+        ]
+        .into_iter()
+        .map(|loader_state_tag| {
+            Message::Account(fixtures::loader_message_account(
+                Pubkey::new_from_array([7; 32]),
+                loader_state_tag,
+            ))
+        })
+        .collect()
+    }
+
+    /// Starts the client loop of one `subscriber_id` session whose first request takes the
+    /// loader's accounts, from `from_slot` if it is set.
+    fn spawn_loader_accounts_client(
+        subscriber_id: &str,
+        from_slot: Option<u64>,
+        broadcast: SubscriberChannels,
+        replay_tx: Option<mpsc::Sender<ReplayStoredSlotsRequest>>,
+    ) -> ClientHandles {
+        let (client_tx, client_rx) = mpsc::unbounded_channel();
+        let (stream_tx, stream_rx) = load_aware_channel(64, WeightScales::default());
+        let session = ClientSession::new(
+            0,
+            Some(subscriber_id.into()),
+            "test".into(),
+            CancellationToken::new(),
+            None,
+        );
+        tokio::spawn(GrpcService::client_loop(
+            session,
+            stream_tx,
+            client_rx,
+            None,
+            broadcast,
+            replay_tx,
+            TaskTracker::new(),
+            None,
+        ));
+        client_tx
+            .send(Ok((from_slot, create_filter_with_loader_accounts())))
+            .unwrap();
+        (client_tx, stream_rx)
+    }
+
+    #[tokio::test]
+    async fn live_program_buffer_updates_are_counted_under_the_subscriber_id() {
+        let subscriber_id = "client-loop-live-program-buffer";
+        let broadcast = SubscriberChannels::new(16, 16, 16);
+        let (_client_tx, mut stream_rx) =
+            spawn_loader_accounts_client(subscriber_id, None, broadcast.clone(), None);
+        settle().await;
+
+        broadcast.send(
+            CommitmentLevel::Processed,
+            Arc::new(loader_account_messages()),
+        );
+        for _ in 0..3 {
+            expect_one(&mut stream_rx).await;
+        }
+
+        // The program between the two buffers is sent, and is no buffer update.
+        assert_eq!(
+            metrics::program_buffer_update_sent_counter(subscriber_id).get(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn replayed_program_buffer_updates_are_counted_under_the_subscriber_id() {
+        let subscriber_id = "client-loop-replayed-program-buffer";
+        let (replay_tx, mut replay_rx) = mpsc::channel::<ReplayStoredSlotsRequest>(1);
+        tokio::spawn(async move {
+            if let Some((_commitment, _from_slot, response_tx)) = replay_rx.recv().await {
+                let messages: Vec<_> = loader_account_messages()
+                    .into_iter()
+                    .map(ReplayResponseMessageType::Single)
+                    .collect();
+                let _ = response_tx.send(ReplayedResponse::Messages(Replay {
+                    bank_id_span: BankSpan::of(&messages),
+                    messages,
+                    cut: ReplayCut {
+                        last_taken_in: None,
+                        last_sent: None,
+                        next_taken_in: None,
+                    },
+                }));
+            }
+        });
+        let (_client_tx, mut stream_rx) = spawn_loader_accounts_client(
+            subscriber_id,
+            Some(0),
+            SubscriberChannels::new(16, 16, 16),
+            Some(replay_tx),
+        );
+
+        for _ in 0..3 {
+            expect_one(&mut stream_rx).await;
+        }
+
+        assert_eq!(
+            metrics::program_buffer_update_sent_counter(subscriber_id).get(),
+            2
+        );
     }
 
     #[tokio::test]

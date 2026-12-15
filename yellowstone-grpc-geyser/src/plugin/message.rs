@@ -35,6 +35,15 @@ use {
 
 type FromUpdateOneofResult<T> = Result<T, &'static str>;
 
+/// The upgradeable BPF loader, the program that owns the buffer accounts a program deploy or
+/// upgrade writes its bytecode to.
+pub const BPF_LOADER_UPGRADEABLE_ID: Pubkey =
+    Pubkey::from_str_const("BPFLoaderUpgradeab1e11111111111111111111111");
+
+/// How an account of the upgradeable BPF loader starts when it is a program buffer: the bincode
+/// tag of `UpgradeableLoaderState::Buffer`, the enum's variant 1 as a little-endian `u32`.
+const PROGRAM_BUFFER_STATE_TAG: [u8; 4] = 1u32.to_le_bytes();
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CommitmentLevel {
     Processed,
@@ -215,6 +224,16 @@ impl MessageAccountInfo {
 
     pub fn get_pre_encoded(&self) -> Option<&Vec<u8>> {
         self.pre_encoded.get()
+    }
+
+    /// Whether the account is a program buffer: owned by [`BPF_LOADER_UPGRADEABLE_ID`], with data
+    /// that starts with the loader's `Buffer` state tag.
+    ///
+    /// A program deploy or upgrade writes the program's bytecode to a buffer in chunks, and each
+    /// chunk is one update that carries the whole buffer. `false` for the loader's other accounts:
+    /// a program, its program data, an account not initialized yet.
+    pub fn is_program_buffer(&self) -> bool {
+        self.owner == BPF_LOADER_UPGRADEABLE_ID && self.data.starts_with(&PROGRAM_BUFFER_STATE_TAG)
     }
 }
 
@@ -765,12 +784,25 @@ impl Message {
             Self::Block(msg) => msg.meta.slot,
         }
     }
+
+    /// Whether the message is an account update of a program buffer, as
+    /// [`MessageAccountInfo::is_program_buffer`] tells it.
+    ///
+    /// `false` for every other message, including a [`Message::Block`] that holds such an
+    /// account.
+    pub fn is_program_buffer_update(&self) -> bool {
+        match self {
+            Self::Account(message) => message.account.is_program_buffer(),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use {
-        super::MessageBlockFooter,
+        super::{Message, MessageAccountInfo, MessageBlockFooter, BPF_LOADER_UPGRADEABLE_ID},
+        crate::plugin::filter::fixtures,
         agave_geyser_plugin_interface::{
             block_footer::{
                 BlockFinalizationCert, BlockFooterV1, NotarRewardCertificate,
@@ -780,7 +812,97 @@ mod tests {
         },
         solana_bls_signatures::SignatureCompressed,
         solana_hash::Hash,
+        solana_pubkey::Pubkey,
+        std::sync::Arc,
     };
+
+    fn account_with(owner: Pubkey, data: &[u8]) -> MessageAccountInfo {
+        fixtures::account_info(
+            Pubkey::new_from_array([7; 32]),
+            owner,
+            data.to_vec(),
+            1000,
+            None,
+        )
+    }
+
+    /// The data of a program buffer: the `Buffer` tag, its authority, then `bytecode`.
+    fn program_buffer_data(bytecode: &[u8]) -> Vec<u8> {
+        let mut data = vec![1, 0, 0, 0, 1];
+        data.extend_from_slice(&[9; 32]);
+        data.extend_from_slice(bytecode);
+        data
+    }
+
+    #[test]
+    fn loader_account_with_the_buffer_tag_is_a_program_buffer() {
+        let with_bytecode = program_buffer_data(&[0xaa; 64]);
+        assert!(account_with(BPF_LOADER_UPGRADEABLE_ID, &with_bytecode).is_program_buffer());
+        // A buffer with no authority and no bytecode yet.
+        assert!(
+            account_with(BPF_LOADER_UPGRADEABLE_ID, &program_buffer_data(&[])).is_program_buffer()
+        );
+        // The tag alone, the shortest data that holds it.
+        assert!(account_with(BPF_LOADER_UPGRADEABLE_ID, &[1, 0, 0, 0]).is_program_buffer());
+    }
+
+    #[test]
+    fn loader_account_in_another_state_is_not_a_program_buffer() {
+        // Uninitialized, Program, ProgramData, then tags that only share bytes with Buffer's.
+        for loader_state_tag in [0u32, 2, 3, 0x0000_0101, 0x0100_0001, 0x0100_0000, u32::MAX] {
+            let mut data = loader_state_tag.to_le_bytes().to_vec();
+            data.extend_from_slice(&[1; 64]);
+            assert!(
+                !account_with(BPF_LOADER_UPGRADEABLE_ID, &data).is_program_buffer(),
+                "tag {loader_state_tag:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn loader_account_too_short_for_the_tag_is_not_a_program_buffer() {
+        let buffer_tag = [1, 0, 0, 0];
+        for data_len in 0..buffer_tag.len() {
+            assert!(
+                !account_with(BPF_LOADER_UPGRADEABLE_ID, &buffer_tag[..data_len])
+                    .is_program_buffer(),
+                "{data_len} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn buffer_tag_under_another_owner_is_not_a_program_buffer() {
+        let data = program_buffer_data(&[0xaa; 64]);
+        let mut one_byte_off = BPF_LOADER_UPGRADEABLE_ID.to_bytes();
+        one_byte_off[31] ^= 1;
+        for owner in [
+            Pubkey::default(),
+            Pubkey::from_str_const("BPFLoader2111111111111111111111111111111111"),
+            Pubkey::from_str_const("LoaderV411111111111111111111111111111111111"),
+            Pubkey::new_from_array(one_byte_off),
+        ] {
+            assert!(
+                !account_with(owner, &data).is_program_buffer(),
+                "owner {owner}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_account_message_is_a_program_buffer_update() {
+        let pubkey = Pubkey::new_from_array([7; 32]);
+        let buffer = fixtures::loader_message_account(pubkey, fixtures::LOADER_BUFFER_STATE_TAG);
+        let program = fixtures::loader_message_account(pubkey, fixtures::LOADER_PROGRAM_STATE_TAG);
+        assert!(Message::Account(Arc::clone(&buffer)).is_program_buffer_update());
+        assert!(!Message::Account(program).is_program_buffer_update());
+
+        // A block that holds the buffer is a block update, not an account update.
+        let block = fixtures::message_block(100, Vec::new(), vec![buffer], Vec::new());
+        assert!(!Message::Block(block).is_program_buffer_update());
+        assert!(!Message::Entry(fixtures::message_entry(100, 0)).is_program_buffer_update());
+        assert!(!Message::BlockMeta(fixtures::message_block_meta(100)).is_program_buffer_update());
+    }
 
     fn footer_message(footer: &VersionedBlockFooter<'_>) -> MessageBlockFooter {
         let info = ReplicaBlockFooterInfo {

@@ -81,6 +81,14 @@ lazy_static::lazy_static! {
         &["subscriber_id"]
     ).unwrap();
 
+    static ref GRPC_PROGRAM_BUFFER_UPDATE_SENT: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "yellowstone_grpc_geyser_program_buffer_update_sent_total",
+            "Number of program buffer account updates (upgradeable BPF loader) sent over grpc to downstream client",
+        ),
+        &["subscriber_id"]
+    ).unwrap();
+
     static ref GRPC_SUBSCRIBER_SEND_BANDWIDTH_LOAD: IntGaugeVec = IntGaugeVec::new(
         Opts::new(
             "yellowstone_grpc_geyser_subscriber_send_bandwidth_load",
@@ -270,6 +278,7 @@ impl PrometheusService {
             register!(SUBSCRIPTIONS_TOTAL);
             register!(MISSED_STATUS_MESSAGE);
             register!(GRPC_MESSAGE_SENT);
+            register!(GRPC_PROGRAM_BUFFER_UPDATE_SENT);
             register!(GEYSER_ACCOUNT_UPDATE_RECEIVED);
             register!(GRPC_SUBSCRIBER_SEND_BANDWIDTH_LOAD);
             register!(GRPC_SUBSCRIBER_QUEUE_SIZE);
@@ -500,6 +509,25 @@ pub fn incr_geyser_untrack_slot_event_dropped() {
 /// [`incr_grpc_message_sent_counter`] bumps.
 pub fn grpc_message_sent_counter(subscriber_id: &str) -> IntCounter {
     GRPC_MESSAGE_SENT.with_label_values(&[subscriber_id])
+}
+
+/// The counter of program buffer account updates sent under `subscriber_id`, to keep and bump
+/// without a label lookup per update.
+///
+/// It is the `yellowstone_grpc_geyser_program_buffer_update_sent_total` counter that
+/// [`incr_program_buffer_update_sent`] bumps. Taking it creates the subscriber's series at 0, so
+/// a subscriber's first buffer update shows in `increase()`.
+pub fn program_buffer_update_sent_counter(subscriber_id: &str) -> IntCounter {
+    GRPC_PROGRAM_BUFFER_UPDATE_SENT.with_label_values(&[subscriber_id])
+}
+
+/// Counts one program buffer account update sent under `subscriber_id`.
+///
+/// Call it once per update queued for a client, when the update's message is one
+/// [`Message::is_program_buffer_update`](crate::plugin::message::Message::is_program_buffer_update)
+/// accepts.
+pub fn incr_program_buffer_update_sent(subscriber_id: &str) {
+    program_buffer_update_sent_counter(subscriber_id).inc();
 }
 
 /// The gauge of one commitment level's reverse index entries, to keep and set without a label
@@ -744,6 +772,7 @@ pub fn reset_metrics() {
     // Reset counter vectors (clears all label combinations)
     MISSED_STATUS_MESSAGE.reset();
     GRPC_MESSAGE_SENT.reset();
+    GRPC_PROGRAM_BUFFER_UPDATE_SENT.reset();
     GRPC_CLIENT_DISCONNECTS.reset();
     GRPC_CONCURRENT_SUBSCRIBE_PER_SUBSCRIBER_ID.reset();
     TOTAL_TRAFFIC_SENT.reset();
