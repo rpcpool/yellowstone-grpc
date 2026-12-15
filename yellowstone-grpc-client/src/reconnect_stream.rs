@@ -3,9 +3,7 @@
 
 use {
     crate::{
-        reconnect::{
-            is_recoverable_status_code, BackoffInstance, ReconnectPolicy, ReconnectRequest,
-        },
+        reconnect::{is_recoverable_status_code, BackoffInstance, ReconnectRequest},
         tracked_stream::{BankRef, BankTracker, TrackedStream},
         Backoff, GeyserGrpcClientError, GrpcConnector, ReconnectConfig, TonicGrpcConnector,
     },
@@ -37,13 +35,12 @@ pub enum ReconnectEvent {
 /// What a dropped connection leaves behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Disconnected {
-    /// Banks the user received content of (account writes, transactions, transaction statuses,
-    /// entries or CreatedBank) but not their Block, block footer or block meta, in slot order.
+    /// Banks the user may hold in part after this disconnect, in slot order. Discard these banks.
     ///
-    /// The server sends a bank's Block, block footer and block meta after all of its content,
-    /// so these are the only banks the user may hold in part: discard them. A replay from
-    /// [`Disconnected::replay_from_slot`] resends the ones at or above it whole. The stream
-    /// drops whatever a later connection sends of the others.
+    /// A live subscription can join a bank in progress. A later replay of that bank can drop
+    /// before it reaches either the content already held or the bank's Block, footer or block meta.
+    /// A replay from [`Disconnected::replay_from_slot`] resends the listed banks at or above it
+    /// whole. The stream drops whatever a later connection sends of the others.
     pub partial_banks: Vec<BankRef>,
     /// The slot the new connection replays from, or [`None`] if it resumes at the live tip.
     ///
@@ -76,7 +73,7 @@ enum Connection<C: GrpcConnector> {
 /// connection drops on a recoverable error, it yields one [`ReconnectEvent::Disconnected`]
 /// naming the banks the user holds in part, then reconnects with the latest request sent on the
 /// [`SubscribeRequestSink`](crate::SubscribeRequestSink), from the slot the
-/// [`ReconnectPolicy`] picks.
+/// [`ReconnectPolicy`](crate::ReconnectPolicy) picks.
 ///
 /// The stream adds the [`RECONNECT_FILTER_KEY`](crate::RECONNECT_FILTER_KEY) block meta and
 /// slot filters to every request, and hides what only they match.
@@ -119,7 +116,6 @@ enum Connection<C: GrpcConnector> {
 pub struct ReconnectStream<C: GrpcConnector = TonicGrpcConnector> {
     connector: C,
     request: ReconnectRequest,
-    policy: ReconnectPolicy,
     backoff: Backoff,
     /// What is left of the retry budget: the delays of the next reconnects.
     retries: BackoffInstance,
@@ -175,11 +171,10 @@ where
         request: ReconnectRequest,
         config: ReconnectConfig,
     ) -> Self {
-        let tracker = BankTracker::new(request.load().from_slot);
+        let tracker = BankTracker::new(request.load().from_slot, config.policy);
         Self {
             connector,
             request,
-            policy: config.policy,
             retries: config.backoff.instance(),
             backoff: config.backoff,
             connection: Connection::Open(TrackedStream::new(stream, tracker)),
@@ -221,7 +216,7 @@ where
             return Err(status);
         };
         let mut tracker = stream.into_tracker();
-        let disconnected = tracker.disconnect(self.policy);
+        let disconnected = tracker.disconnect();
         log::warn!(
             "subscription dropped: {status}; discarding {} partial banks, reconnecting from slot {:?} in {delay:?}",
             disconnected.partial_banks.len(),
@@ -278,6 +273,7 @@ where
                             return Poll::Pending;
                         }
                         Poll::Ready(Ok(stream)) => {
+                            connecting.tracker.set_replay_request(&this.request.load());
                             this.connection =
                                 Connection::Open(TrackedStream::new(stream, connecting.tracker));
                         }
@@ -315,7 +311,7 @@ mod tests {
     use {
         super::*,
         crate::{
-            reconnect::RECONNECT_FILTER_KEY,
+            reconnect::{ReconnectPolicy, RECONNECT_FILTER_KEY},
             test_tools::{ConnectCall, ScriptedConnector},
             Backoff,
         },
@@ -523,6 +519,192 @@ mod tests {
             ReconnectEvent::Update(account(11, 2))
         );
         assert_eq!(connector.calls()[1].from_slot, Some(10));
+    }
+
+    #[tokio::test]
+    async fn a_cut_replay_reports_new_content_after_a_live_join() {
+        use yellowstone_grpc_proto::prelude::{
+            CommitmentLevel, SubscribeRequestFilterAccounts, SubscribeUpdateAccountInfo,
+        };
+
+        let bank = BankRef {
+            slot: 10,
+            bank_id: 10,
+        };
+        let write = |key: u8, version: u64| {
+            let mut update = account(bank.slot, bank.bank_id);
+            let Some(UpdateOneof::Account(account)) = &mut update.update_oneof else {
+                unreachable!()
+            };
+            account.account = Some(SubscribeUpdateAccountInfo {
+                pubkey: vec![key; 32],
+                owner: vec![0; 32],
+                write_version: version,
+                ..Default::default()
+            });
+            update
+        };
+        // The replay keeps only the latest write to account 1.
+        let live = [write(1, 1), write(2, 2), write(1, 3), write(3, 4)];
+        let replay = &live[1..];
+        let mut request = SubscribeRequest {
+            commitment: Some(CommitmentLevel::Processed as i32),
+            ..Default::default()
+        };
+        request.accounts.insert(
+            "user".to_owned(),
+            SubscribeRequestFilterAccounts {
+                owner: vec!["11111111111111111111111111111111".to_owned()],
+                ..Default::default()
+            },
+        );
+
+        for (join, cut, partial) in [(0, 1, false), (3, 1, true), (4, 1, true), (2, 2, false)] {
+            let connector = ScriptedConnector::default();
+            let connections = [
+                (&live[join..], true),
+                (&replay[..cut], false),
+                (replay, true),
+                (&replay[..1], false),
+            ];
+            for (updates, seal) in &connections {
+                let server = connector.accept();
+                for update in *updates {
+                    server.unbounded_send(Ok(update.clone())).unwrap();
+                }
+                if *seal {
+                    server
+                        .unbounded_send(Ok(internal_meta(bank.slot, bank.bank_id)))
+                        .unwrap();
+                    server.unbounded_send(Ok(confirmed(bank.slot))).unwrap();
+                }
+            }
+            let mut stream = ReconnectStream::connect(
+                connector.clone(),
+                ReconnectRequest::new(request.clone()),
+                config(ReconnectPolicy::default(), 4),
+            )
+            .await
+            .unwrap();
+            for (i, (updates, _)) in connections.iter().enumerate() {
+                for update in *updates {
+                    assert_eq!(
+                        next(&mut stream).await,
+                        ReconnectEvent::Update(update.clone())
+                    );
+                }
+                let banks = if i == 1 && partial {
+                    vec![bank]
+                } else {
+                    vec![]
+                };
+                assert_eq!(
+                    next(&mut stream).await,
+                    disconnected(banks, Some(bank.slot)),
+                    "connection {i}, join {join}, cut {cut}"
+                );
+            }
+            let starts: Vec<_> = connector
+                .calls()
+                .iter()
+                .map(|call| call.from_slot)
+                .collect();
+            assert_eq!(starts, [None, Some(10), Some(10), Some(10)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_live_join_can_miss_created_bank_before_its_accounts() {
+        use yellowstone_grpc_proto::prelude::{
+            CommitmentLevel, SubscribeRequestFilterSlots, SubscribeUpdateAccountInfo,
+        };
+
+        let bank = BankRef {
+            slot: 10,
+            bank_id: 10,
+        };
+        let mut write = account(bank.slot, bank.bank_id);
+        let Some(UpdateOneof::Account(msg)) = &mut write.update_oneof else {
+            unreachable!()
+        };
+        msg.account = Some(SubscribeUpdateAccountInfo {
+            pubkey: vec![1; 32],
+            write_version: 1,
+            ..Default::default()
+        });
+        let slot_update = |status: SlotStatus| SubscribeUpdate {
+            filters: vec!["slots".to_owned()],
+            update_oneof: Some(UpdateOneof::Slot(SubscribeUpdateSlot {
+                slot: bank.slot,
+                bank_id: Some(bank.bank_id),
+                status: status as i32,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let created = slot_update(SlotStatus::SlotCreatedBank);
+        let confirmed = slot_update(SlotStatus::SlotConfirmed);
+        let mut req = SubscribeRequest {
+            commitment: Some(CommitmentLevel::Confirmed as i32),
+            ..Default::default()
+        };
+        req.accounts.insert("user".to_owned(), Default::default());
+        req.slots.insert(
+            "slots".to_owned(),
+            SubscribeRequestFilterSlots {
+                interslot_updates: Some(true),
+                ..Default::default()
+            },
+        );
+
+        for cut in [1, 2] {
+            let connector = ScriptedConnector::default();
+            let first = connector.accept();
+            // At confirmed the live CreatedBank went out before the construction write.
+            first.unbounded_send(Ok(write.clone())).unwrap();
+            first
+                .unbounded_send(Ok(internal_meta(bank.slot, bank.bank_id)))
+                .unwrap();
+            first.unbounded_send(Ok(confirmed.clone())).unwrap();
+            drop(first);
+            let second = connector.accept();
+            // Replay preserves the original position of CreatedBank, after the construction write.
+            let replay = [&write, &created];
+            for &update in &replay[..cut] {
+                second.unbounded_send(Ok(update.clone())).unwrap();
+            }
+            drop(second);
+            let mut stream = ReconnectStream::connect(
+                connector,
+                ReconnectRequest::new(req.clone()),
+                config(ReconnectPolicy::default(), 3),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                next(&mut stream).await,
+                ReconnectEvent::Update(write.clone())
+            );
+            assert_eq!(
+                next(&mut stream).await,
+                ReconnectEvent::Update(confirmed.clone())
+            );
+            assert_eq!(
+                next(&mut stream).await,
+                disconnected(vec![], Some(bank.slot))
+            );
+            for &update in &replay[..cut] {
+                assert_eq!(
+                    next(&mut stream).await,
+                    ReconnectEvent::Update(update.clone())
+                );
+            }
+            let expected = if cut == 1 { vec![bank] } else { vec![] };
+            assert_eq!(
+                next(&mut stream).await,
+                disconnected(expected, Some(bank.slot))
+            );
+        }
     }
 
     #[tokio::test]
