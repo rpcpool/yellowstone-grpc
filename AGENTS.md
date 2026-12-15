@@ -120,6 +120,44 @@ A client joins the index only after its replay phase, so `ReplayPhase` always re
 receiver. An indexed client gets only what its index keys find: give a new filter kind index keys
 in `Filter::index_keys`, or have it return `None`.
 
+A `from_slot` replay reads only what the client's index keys find. A stored bank is a list of
+messages, and the bank's key index says where each key's messages are in that list:
+
+```text
+bank messages:  0 account A (owner P)   1 transaction (A, B)   2 account B (owner P)   3 entry
+key index:      Account(A) -> 0         Owner(P) -> 0, 2       Transaction(A) -> 1
+                Account(B) -> 2         Entries  -> 3          Transaction(B) -> 1
+client keys:    Account(B), Transaction(B)   ->   the replay reads messages 1 and 2
+```
+
+Each piece has one job:
+
+- The block machine wraps each bank that enters the replay window in a `ReplayBank`: the bank,
+  and a slot for its key index. `FrozenBank` is the reconstructed block, and nothing else.
+- The bank thread (`BankThread`, named `solGrpcBank`) fills that slot with its
+  `BankKeyIndexBuilder` while replay is on (`ReplayBank::index_with`). It also frees the banks
+  the window evicts.
+- Block reconstruction answers a replay request with two `SealedBank` items per bank, one on
+  each side of the bank's CreatedBank: the bank's messages in a range, and its key index if the
+  slot is filled. The account writes made before CreatedBank are mostly a few sysvars, but a
+  bank in the partitioned-rewards window writes up to 4,096 stake accounts there.
+- `ReplayMessages`, on the client's task, asks the index where the client's keys are
+  (`BankKeyIndex::find_message_positions`) and hands out only those messages. A bank with no key
+  index yet, and a client with no index keys, hand out every message.
+- `Filter::get_updates` still makes the exact match. The index knows a key by an 8-byte hash,
+  so it can also find a message of another key, which the filter drops. A replay hashes the
+  client's keys once (`BankKeyIndex::hash_index_keys`), not once per bank.
+- `ReplayBudget` makes a replay yield: a message that gives an update spends one unit of
+  tokio's budget of 128 per poll, and so does every message of a client without index keys.
+  128 messages that give a client with index keys no update spend one unit together.
+
+Keep `for_each_index_key` the one list of the keys a message carries, for the live reversed
+index and the bank key index alike: a key either one misses loses that update.
+
+The bank thread keeps the scheduling policy of the thread that loads the plugin. A host that
+pins threads by name must leave `solGrpcBank` out of its real-time rules: it frees whole banks
+and builds key indexes, a few milliseconds at a time.
+
 A client joins the index in two steps, after its replay phase. It sends `IndexChange::Prepare`
 and keeps reading and filtering its broadcast receiver while the owner claims the indexed
 subscriber's keys. When the owner answers, the client sends `IndexChange::Join` with the receiver.

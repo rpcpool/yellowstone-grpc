@@ -10,6 +10,16 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+# 2026-12-14
+
+- yellowstone-grpc-geyser 18.0.1
+
+### Misc
+
+- plugin: `from_slot` replay looks up a client's route keys in a per-bank index instead of scanning every message.
+- plugin: `from_slot` replay yields regularly, so many replays at once no longer hold every runtime worker.
+- plugin: the `solGrpcBankDrop` thread is now `solGrpcBank`, since it also builds the replay indexes.
+
 # 2026-12-09
 
 - yellowstone-grpc-geyser 18.0.0
@@ -18,7 +28,6 @@ The minor version will be incremented upon a breaking change and the patch versi
 ### Features
 
 - plugin: a `Dead` slot update carries the `bank_id` of the bank that died, and its parent slot. Agave 4.5 reports `Dead` per bank through `update_bank_status`, and no longer through `update_slot_status`. A `Dead` used to carry no `bank_id`.
-- proto: `SubscribeUpdateAccountInfo` has an optional `txn_index`, the block index of the transaction that wrote the account. It is the same index as `SubscribeUpdateTransactionInfo.index`. The plugin leaves it unset for now, because agave 4.5.0-rc.1 sends account updates without it.
 - proto/plugin: `RewardType` has a new value, `BlockRevenueSharing` (7). Agave 4.5 pays a stake account its share of block revenue as a separate reward of this type. So the rewards of a block can list one stake account twice: `Staking` for inflation and `BlockRevenueSharing` for the revenue share. A reward type that the proto does not have yet goes out as `Unspecified`.
 
 ### Misc

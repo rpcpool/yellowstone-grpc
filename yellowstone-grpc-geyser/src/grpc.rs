@@ -32,7 +32,7 @@ use {
         },
         ratelimit::{MethodRatelimiter, PrometheusRatelimitCallbacks},
         reverse_index::{
-            ClientIndexing, IndexChange, IndexKey, IndexWorkLimits, LeaveOnDrop,
+            BankKeyIndex, ClientIndexing, IndexChange, IndexKey, IndexWorkLimits, LeaveOnDrop,
             INDEX_KEYS_PER_STEP,
         },
         stream::{tokio::BatchStreamUnboundedReceiver, BatchStream},
@@ -50,7 +50,7 @@ use {
         pki_types::{pem::PemObject, PrivateKeyDer},
         ServerConfig,
     },
-    solana_clock::{Slot, MAX_RECENT_BLOCKHASHES},
+    solana_clock::{BankId, Slot, MAX_RECENT_BLOCKHASHES},
     std::{
         collections::HashMap,
         io,
@@ -584,6 +584,15 @@ pub enum ReplayResponseMessageType {
     Single(Message),
     /// The messages of `batch` in `range`, so part of a shared batch is replayed without a copy.
     Batch(Arc<Vec<Message>>, Range<usize>),
+    /// The messages of a sealed bank in `range`, all of them that bank's accounts, transactions
+    /// and entries. A client with index keys reads only the ones `key_index` finds for its keys.
+    SealedBank {
+        bank_id: BankId,
+        messages: Arc<Vec<Message>>,
+        range: Range<usize>,
+        /// [`None`] until the bank thread has built it.
+        key_index: Option<BankKeyIndex>,
+    },
 }
 
 impl<'a> IntoIterator for &'a ReplayResponseMessageType {
@@ -622,7 +631,12 @@ impl<'a> Iterator for ReplayResponseMessageIterator<'a> {
                     None
                 }
             }
-            ReplayResponseMessageType::Batch(batch, range) => {
+            ReplayResponseMessageType::Batch(batch, range)
+            | ReplayResponseMessageType::SealedBank {
+                messages: batch,
+                range,
+                ..
+            } => {
                 let index = range.start + self.current_index;
                 if index < range.end {
                     self.current_index += 1;
@@ -632,6 +646,36 @@ impl<'a> Iterator for ReplayResponseMessageIterator<'a> {
                 }
             }
         }
+    }
+}
+
+/// Decides which replayed messages spend a unit of tokio's cooperative budget, of which a
+/// task has 128 per poll, so that a long replay yields to the runtime's other tasks.
+struct ReplayBudget {
+    client_has_index_keys: bool,
+    messages_without_update: u64,
+}
+
+impl ReplayBudget {
+    /// How many messages that give a client with index keys no update spend one unit.
+    const MESSAGES_WITHOUT_UPDATE_PER_UNIT: u64 = 128;
+
+    const fn new(client_has_index_keys: bool) -> Self {
+        Self {
+            client_has_index_keys,
+            messages_without_update: 0,
+        }
+    }
+
+    /// Whether the message just taken from the replay spends a unit. A message that gave an
+    /// update does, and so does every message of a client without index keys.
+    const fn message_spends_unit(&mut self, gave_update: bool) -> bool {
+        if gave_update || !self.client_has_index_keys {
+            return true;
+        }
+        self.messages_without_update += 1;
+        self.messages_without_update
+            .is_multiple_of(Self::MESSAGES_WITHOUT_UPDATE_PER_UNIT)
     }
 }
 
@@ -1916,6 +1960,7 @@ impl GrpcService {
                     &broadcast,
                     replay_stored_slots_tx.as_ref(),
                     commitment,
+                    index_keys.as_deref(),
                     from_slot,
                     &task_tracker,
                     client_unresponsive_timeout,
@@ -2095,6 +2140,9 @@ impl GrpcService {
     /// backpressure, and returns the live receiver positioned after them.
     /// On failure, records why on `session` and tells the client.
     ///
+    /// A send that finds room in `stream_tx` does not yield, so a [`ReplayBudget`] makes the
+    /// loop yield to the runtime's other tasks, always between two messages.
+    ///
     /// # Arguments
     ///
     /// * `session` - The client session: its filter shapes the replay.
@@ -2103,6 +2151,8 @@ impl GrpcService {
     /// * `replay_stored_slots_tx` - Requests to block reconstruction, or [`None`] when replay
     ///   is off.
     /// * `commitment` - The commitment of the replay and of the live stream.
+    /// * `index_keys` - The client's index keys, or [`None`]. With them, a sealed bank with a key
+    ///   index hands out only the messages the keys find.
     /// * `from_slot` - The first slot to replay.
     /// * `task_tracker` - Runs the tasks that send the client an error.
     /// * `client_unresponsive_timeout` - How long the client can leave a replayed update
@@ -2118,6 +2168,7 @@ impl GrpcService {
         broadcast: &SubscriberChannels,
         replay_stored_slots_tx: Option<&mpsc::Sender<ReplayStoredSlotsRequest>>,
         commitment: CommitmentLevel,
+        index_keys: Option<&[IndexKey]>,
         from_slot: Slot,
         task_tracker: &TaskTracker,
         client_unresponsive_timeout: Option<Duration>,
@@ -2192,7 +2243,7 @@ impl GrpcService {
                 session.disconnect_reason = "client_broadcast_lag";
             }
         };
-        let mut phase = match ReplayPhase::new(messages_rx, commitment, replay) {
+        let mut phase = match ReplayPhase::new(messages_rx, commitment, replay, index_keys) {
             Ok(phase) => phase,
             Err(error) => {
                 broadcast_failed(session, error);
@@ -2201,6 +2252,7 @@ impl GrpcService {
         };
 
         // The replay, the missed batch and the backlog, all sent with backpressure.
+        let mut replay_budget = ReplayBudget::new(index_keys.is_some());
         loop {
             let message = match phase.next().await {
                 Ok(Some(message)) => message,
@@ -2210,7 +2262,10 @@ impl GrpcService {
                     return None;
                 }
             };
-            for filtered_message in session.filter.get_updates(&message, Some(commitment)) {
+            let filtered_updates = session.filter.get_updates(&message, Some(commitment));
+            let spends_budget_unit =
+                replay_budget.message_spends_unit(!filtered_updates.is_empty());
+            for filtered_message in filtered_updates {
                 let send = stream_tx.send(Ok(filtered_message));
                 let sent = match client_unresponsive_timeout {
                     Some(timeout) => tokio::time::timeout(timeout, send).await,
@@ -2235,6 +2290,9 @@ impl GrpcService {
                         return None;
                     }
                 }
+            }
+            if spends_budget_unit {
+                tokio::task::coop::consume_budget().await;
             }
         }
         Some(phase.into_receiver())

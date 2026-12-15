@@ -8,6 +8,7 @@ use {
                 MessageEntry, MessageSlot, MessageTransaction, SlotStatus,
             },
         },
+        reverse_index::{BankKeyIndex, BankKeyIndexBuilder},
     },
     foldhash::{HashMap as FoldHashMap, HashMapExt},
     solana_clock::{BankId, Slot},
@@ -15,7 +16,7 @@ use {
     solana_pubkey::Pubkey,
     std::{
         collections::{btree_map::Range, BTreeMap, VecDeque},
-        sync::{Arc, LazyLock},
+        sync::{Arc, LazyLock, OnceLock},
     },
 };
 
@@ -359,6 +360,25 @@ impl FrozenBank {
     }
 }
 
+/// A sealed bank in the replay window, and its key index once the bank thread has built it.
+pub struct ReplayBank {
+    bank: Arc<FrozenBank>,
+    /// Set once. A replay that finds no index yet reads every message of the bank.
+    key_index: OnceLock<BankKeyIndex>,
+}
+
+impl ReplayBank {
+    pub fn key_index(&self) -> Option<&BankKeyIndex> {
+        self.key_index.get()
+    }
+
+    /// Builds the key index from the bank's own messages. Only the bank thread calls this.
+    pub fn index_with(&self, key_index_builder: &mut BankKeyIndexBuilder) {
+        self.key_index
+            .get_or_init(|| key_index_builder.build(&self.bank.messages()));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SlotCommitmentStatusUpdate {
     pub slot: Slot,
@@ -374,6 +394,8 @@ struct SlotProgression {
 
 pub struct ReplayedSlot<'frozen_bank> {
     pub frozen_block: &'frozen_bank FrozenBank,
+    /// The bank's key index, if the bank thread has built it.
+    pub key_index: Option<&'frozen_bank BankKeyIndex>,
     pub slot_status_messages: Vec<SlotCommitmentStatusUpdate>,
 }
 
@@ -384,9 +406,9 @@ pub struct ReplayedSlot<'frozen_bank> {
 /// is no other way to expose "no winner is clear yet" through this API.
 pub struct ReplayIter<'storage> {
     storage: &'storage BlockMachineStorage,
-    iter: Range<'storage, Slot, Vec<Arc<FrozenBank>>>,
+    iter: Range<'storage, Slot, Vec<Arc<ReplayBank>>>,
     min_commitment: CommitmentLevel,
-    current: std::slice::Iter<'storage, Arc<FrozenBank>>,
+    current: std::slice::Iter<'storage, Arc<ReplayBank>>,
 }
 
 impl<'storage> Iterator for ReplayIter<'storage> {
@@ -394,10 +416,11 @@ impl<'storage> Iterator for ReplayIter<'storage> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(frozen) = self.current.next() {
+            if let Some(replay_bank) = self.current.next() {
                 return Some(ReplayedSlot {
-                    frozen_block: frozen.as_ref(),
-                    slot_status_messages: self.storage.replay_status_for(frozen),
+                    frozen_block: replay_bank.bank.as_ref(),
+                    key_index: replay_bank.key_index(),
+                    slot_status_messages: self.storage.replay_status_for(&replay_bank.bank),
                 });
             }
             let (&slot, candidates) = self.iter.next()?;
@@ -443,6 +466,9 @@ impl<'storage> Iterator for ReplayIter<'storage> {
 /// for evicted_slot_banks in storage.drain_evicted_banks() {
 ///     bank_thread.free_evicted_banks(evicted_slot_banks);
 /// }
+/// for replay_bank in storage.drain_new_replay_banks() {
+///     bank_thread.build_key_index(replay_bank);
+/// }
 /// let replayed_slots = storage.replay_from_slot(from_slot, min_commitment);
 /// ```
 pub struct BlockMachineStorage {
@@ -486,14 +512,17 @@ pub struct BlockMachineStorage {
     // having precedence -- and collapses to exactly the one resolved bank the moment the
     // slot reaches Confirmed or Finalized (see `discard_losing_banks`). Never empty for a
     // tracked slot: an entry only exists once at least one candidate has sealed.
-    replayed_slot: BTreeMap<Slot, Vec<Arc<FrozenBank>>>,
+    replayed_slot: BTreeMap<Slot, Vec<Arc<ReplayBank>>>,
     ready_queue: VecDeque<(SlotCommitmentStatusUpdate, Arc<FrozenBank>)>,
     replayed_capacity: usize,
     num_buffered_finalized_slot: usize,
     /// The sealed banks of the slots evicted from
     /// [`replayed_slot`](BlockMachineStorage::replayed_slot), one list per slot, until
     /// [`BlockMachineStorage::drain_evicted_banks`] takes them.
-    evicted_banks: Vec<Vec<Arc<FrozenBank>>>,
+    evicted_banks: Vec<Vec<Arc<ReplayBank>>>,
+    /// The banks that entered the replay window since the last
+    /// [`BlockMachineStorage::drain_new_replay_banks`]. Empty while replay is off.
+    new_replay_banks: Vec<Arc<ReplayBank>>,
     min_slot: Option<Slot>,
     // Highest slot number observed across any message so far, and the value it had at the
     // last stale-slot sweep -- together these throttle `sweep_stale_slots` to run only every
@@ -529,6 +558,7 @@ impl BlockMachineStorage {
             replayed_capacity,
             num_buffered_finalized_slot: 0,
             evicted_banks: Vec::new(),
+            new_replay_banks: Vec::new(),
             min_slot: None,
             max_slot_seen: 0,
             last_stale_gc_at: 0,
@@ -801,7 +831,7 @@ impl BlockMachineStorage {
         // any other candidate that had been sitting there while it was still ambiguous is
         // no longer valid replay content (see the module doc comment).
         if let Some(candidates) = self.replayed_slot.get_mut(&slot) {
-            candidates.retain(|c| c.bank_id == winner);
+            candidates.retain(|c| c.bank.bank_id == winner);
         }
     }
 
@@ -896,16 +926,26 @@ impl BlockMachineStorage {
         self.replayed_slot
             .get(&slot)?
             .iter()
+            .map(|replay_bank| &replay_bank.bank)
             .find(|frozen| frozen.bank_id == bank_id)
     }
 
     /// Adds `frozen` as a candidate available for replay at its slot. Idempotent: a second
     /// call for a bank_id already present is a no-op, so callers never need to check first.
+    /// While replay is on, the new candidate is also listed in `new_replay_banks`.
     fn add_replay_candidate(&mut self, slot: Slot, frozen: Arc<FrozenBank>) {
         let candidates = self.replayed_slot.entry(slot).or_default();
-        if !candidates.iter().any(|c| c.bank_id == frozen.bank_id) {
-            candidates.push(frozen);
+        if candidates.iter().any(|c| c.bank.bank_id == frozen.bank_id) {
+            return;
         }
+        let replay_bank = Arc::new(ReplayBank {
+            bank: frozen,
+            key_index: OnceLock::new(),
+        });
+        if self.replayed_capacity > 0 {
+            self.new_replay_banks.push(Arc::clone(&replay_bank));
+        }
+        candidates.push(replay_bank);
     }
 
     /// Infers `slot`'s resolved winning bank_id when it hasn't been named by a direct
@@ -922,7 +962,8 @@ impl BlockMachineStorage {
             return;
         }
         if let Some([sealed]) = self.replayed_slot.get(&slot).map(Vec::as_slice) {
-            self.resolved_bank_per_slot.insert(slot, sealed.bank_id);
+            self.resolved_bank_per_slot
+                .insert(slot, sealed.bank.bank_id);
             return;
         }
         match self.slot_to_banks.get(&slot).map(Vec::as_slice) {
@@ -1167,8 +1208,14 @@ impl BlockMachineStorage {
     /// # Returns
     ///
     /// The banks of each evicted slot, in eviction order. Empty if no slot was evicted.
-    pub fn drain_evicted_banks(&mut self) -> std::vec::Drain<'_, Vec<Arc<FrozenBank>>> {
+    pub fn drain_evicted_banks(&mut self) -> std::vec::Drain<'_, Vec<Arc<ReplayBank>>> {
         self.evicted_banks.drain(..)
+    }
+
+    /// Takes the banks that entered the replay window since the last call, in seal order, so
+    /// the caller can have their key indexes built off its own thread.
+    pub fn drain_new_replay_banks(&mut self) -> std::vec::Drain<'_, Arc<ReplayBank>> {
+        self.new_replay_banks.drain(..)
     }
 
     pub fn replay_from_slot(&self, slot: Slot, min_commitment: CommitmentLevel) -> ReplayIter<'_> {
@@ -1261,7 +1308,6 @@ mod tests {
                 data: Bytes::new(),
                 write_version,
                 txn_signature: None,
-                txn_index: None,
                 pre_encoded: OnceLock::new(),
             },
             slot,
@@ -1290,7 +1336,6 @@ mod tests {
                 data: Bytes::new(),
                 write_version: 1,
                 txn_signature: None,
-                txn_index: None,
                 pre_encoded: OnceLock::new(),
             },
             slot,
