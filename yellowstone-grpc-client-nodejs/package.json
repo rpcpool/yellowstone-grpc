@@ -47,12 +47,21 @@
     "@triton-one/yellowstone-grpc-napi-linux-x64-gnu": "0.4.1",
     "@triton-one/yellowstone-grpc-napi-linux-x64-musl": "0.4.1"
   },
+  "peerDependencies": {
+    "@solana/kit": "^7.1.1 || ^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@solana/kit": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@babel/core": "^8.0.1",
     "@babel/parser": "^8.0.4",
     "@babel/preset-env": "^8.0.2",
     "@babel/preset-typescript": "^8.0.1",
     "@napi-rs/cli": "^3.7.3",
+    "@solana/kit": "^7.1.1",
     "@swc/core": "^1.15.43",
     "@swc/jest": "^0.2.39",
     "@types/jest": "^30.0.0",
@@ -88,6 +97,11 @@
       "import": "./dist/esm/index.js",
       "require": "./dist/cjs/index.js",
       "types": "./dist/types/index.d.ts"
+    },
+    "./kit": {
+      "types": "./dist/types/kit.d.ts",
+      "import": "./dist/esm/kit.js",
+      "require": "./dist/cjs/kit.js"
     },
     "./napi": {
       "import": "./dist/esm/napi/index.js",

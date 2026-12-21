@@ -10,6 +10,10 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+### Added
+
+- Node.js client: convert complete account updates to Solana Kit accounts with the optional `@triton-one/yellowstone-grpc/kit` entry point.
+
 # 2026-12-15
 
 - yellowstone-grpc-geyser 18.0.2

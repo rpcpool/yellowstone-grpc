@@ -25,6 +25,28 @@ npm run build
 
 Please refer to [examples/typescript](../examples/typescript/README.md) for some usage examples.
 
+### Decode streamed accounts with Solana Kit
+
+If you use `@solana/kit` (^7.1.1 or ^8), the optional `/kit` entry point
+converts a full account update into an `EncodedAccount`. You can pass it to
+a program's account decoder without fetching a second copy over RPC.
+
+```ts
+import { toKitAccount } from "@triton-one/yellowstone-grpc/kit";
+
+stream.on("data", (update) => {
+  const info = update.account?.account;
+  if (!info) return;
+  const account = toKitAccount(info);
+  console.log(account.address, account.programAddress, account.lamports);
+});
+```
+
+Use a subscription without `accountsDataSlice`. The update contains only
+the returned bytes, so the helper uses their length for `space`. Treat the
+shared data buffer as read-only. Slot and write version remain on the
+original update.
+
 ### Reconnecting subscriptions
 
 `subscribeWithReconnect()` opens a subscription that reconnects by itself after a recoverable
