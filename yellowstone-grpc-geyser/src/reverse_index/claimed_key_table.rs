@@ -20,14 +20,16 @@ pub enum ClaimRole {
     Account,
     Owner,
     Transaction,
+    Memcmp,
 }
 
 /// How many claim roles there are.
-pub const CLAIM_ROLE_COUNT: usize = 3;
+pub const CLAIM_ROLE_COUNT: usize = 4;
 
 impl ClaimRole {
     /// Every claim role, by its `u8`.
-    pub const ALL: [Self; CLAIM_ROLE_COUNT] = [Self::Account, Self::Owner, Self::Transaction];
+    pub const ALL: [Self; CLAIM_ROLE_COUNT] =
+        [Self::Account, Self::Owner, Self::Transaction, Self::Memcmp];
 }
 
 /// One held pair, and the slots that claim it.

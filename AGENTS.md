@@ -148,11 +148,13 @@ Each piece has one job:
   so it can also find a message of another key, which the filter drops. A replay hashes the
   client's keys once (`BankKeyIndex::hash_index_keys`), not once per bank.
 - `ReplayBudget` makes a replay yield: a message that gives an update spends one unit of
-  tokio's budget of 128 per poll, and so does every message of a client without index keys.
-  128 messages that give a client with index keys no update spend one unit together.
+  tokio's budget of 128 per poll, and so does every message of a replay that looks up no index
+  keys. In a replay that looks some up, 128 messages without an update spend one unit together.
 
 Keep `for_each_index_key` the one list of the keys a message carries, for the live reversed
-index and the bank key index alike: a key either one misses loses that update.
+index and the bank key index alike: a key either one misses loses that update. A memcmp key is
+not in that list. The live index reads it from an account's data at each claimed memcmp place.
+A bank's key index has none, so a replay to a client with a memcmp key reads every message.
 
 The bank thread keeps the scheduling policy of the thread that loads the plugin. A host that
 pins threads by name must leave `solGrpcBank` out of its real-time rules: it frees whole banks

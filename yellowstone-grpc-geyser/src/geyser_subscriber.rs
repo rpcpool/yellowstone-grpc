@@ -228,12 +228,12 @@ struct ReplayMessages {
 
 impl ReplayMessages {
     /// Starts on `items`, the replay as block reconstruction built it. Without
-    /// `index_keys`, every message of every item goes out.
+    /// `index_keys`, or with a memcmp key among them, every message of every item goes out.
     fn new(items: Vec<ReplayResponseMessageType>, index_keys: Option<&[IndexKey]>) -> Self {
         Self {
             items: items.into_iter(),
             batch: None,
-            index_keys: index_keys.map(BankKeyIndex::hash_index_keys),
+            index_keys: index_keys.and_then(BankKeyIndex::hash_index_keys),
             indexed_bank: None,
             found_positions: Vec::new(),
         }
@@ -434,6 +434,11 @@ impl ReplayPhase {
             next_taken_in,
             done: false,
         })
+    }
+
+    /// Whether the replay looks up index keys. One that does not hands out every message.
+    pub const fn looks_up_index_keys(&self) -> bool {
+        self.replay.index_keys.is_some()
     }
 
     /// The next message to filter and send to the client, in order: the replay, then the

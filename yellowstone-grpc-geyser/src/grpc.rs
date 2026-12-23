@@ -32,8 +32,8 @@ use {
         },
         ratelimit::{MethodRatelimiter, PrometheusRatelimitCallbacks},
         reverse_index::{
-            BankKeyIndex, ClientIndexing, IndexChange, IndexKey, IndexWorkLimits, LeaveOnDrop,
-            INDEX_KEYS_PER_STEP,
+            memcmp_place_of, BankKeyIndex, ClientIndexing, IndexChange, IndexKey, IndexWorkLimits,
+            LeaveOnDrop, MemcmpPlaces, INDEX_KEYS_PER_STEP,
         },
         stream::{tokio::BatchStreamUnboundedReceiver, BatchStream},
         util::stream::{
@@ -381,6 +381,8 @@ pub struct SubscriberChannels {
     index_change_txs: Option<[mpsc::UnboundedSender<IndexChange>; 2]>,
     /// How much index work each owner does, and how often.
     index_work_limits: IndexWorkLimits,
+    /// The memcmp places the owners' indexes read, which bounds the probes of an account update.
+    memcmp_places: Arc<MemcmpPlaces>,
 }
 
 impl SubscriberChannels {
@@ -407,6 +409,7 @@ impl SubscriberChannels {
             finalized: broadcast::channel(finalized).0,
             index_change_txs: None,
             index_work_limits: IndexWorkLimits::default(),
+            memcmp_places: Arc::default(),
         }
     }
 
@@ -491,6 +494,16 @@ impl SubscriberChannels {
     ) -> Option<Arc<[IndexKey]>> {
         self.index_change_txs.as_ref()?;
         let listed_index_keys = client_filter.index_keys()?;
+        // A memcmp key at a place the full list cannot take keeps the client on the broadcast.
+        let memcmp_places_are_listed = listed_index_keys.iter().all(|index_key| match index_key {
+            IndexKey::Memcmp(key_bytes) => {
+                self.memcmp_places.list_place(memcmp_place_of(key_bytes))
+            }
+            _ => true,
+        });
+        if !memcmp_places_are_listed {
+            return None;
+        }
         match held_index_keys {
             Some(held_index_keys) if held_index_keys[..] == listed_index_keys[..] => {
                 Some(Arc::clone(held_index_keys))
@@ -652,25 +665,25 @@ impl<'a> Iterator for ReplayResponseMessageIterator<'a> {
 /// Decides which replayed messages spend a unit of tokio's cooperative budget, of which a
 /// task has 128 per poll, so that a long replay yields to the runtime's other tasks.
 struct ReplayBudget {
-    client_has_index_keys: bool,
+    looks_up_index_keys: bool,
     messages_without_update: u64,
 }
 
 impl ReplayBudget {
-    /// How many messages that give a client with index keys no update spend one unit.
+    /// How many messages without an update spend one unit in a replay that looks up index keys.
     const MESSAGES_WITHOUT_UPDATE_PER_UNIT: u64 = 128;
 
-    const fn new(client_has_index_keys: bool) -> Self {
+    const fn new(looks_up_index_keys: bool) -> Self {
         Self {
-            client_has_index_keys,
+            looks_up_index_keys,
             messages_without_update: 0,
         }
     }
 
     /// Whether the message just taken from the replay spends a unit. A message that gave an
-    /// update does, and so does every message of a client without index keys.
+    /// update does, and so does every message of a replay that looks up no index keys.
     const fn message_spends_unit(&mut self, gave_update: bool) -> bool {
-        if gave_update || !self.client_has_index_keys {
+        if gave_update || !self.looks_up_index_keys {
             return true;
         }
         self.messages_without_update += 1;
@@ -2255,7 +2268,7 @@ impl GrpcService {
         };
 
         // The replay, the missed batch and the backlog, all sent with backpressure.
-        let mut replay_budget = ReplayBudget::new(index_keys.is_some());
+        let mut replay_budget = ReplayBudget::new(phase.looks_up_index_keys());
         loop {
             let message = match phase.next().await {
                 Ok(Some(message)) => message,

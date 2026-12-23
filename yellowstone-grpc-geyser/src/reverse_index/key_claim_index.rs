@@ -4,7 +4,7 @@
 use {
     super::{
         claimed_key_table::{ClaimRole, ClaimedKeyTable, CLAIM_ROLE_COUNT},
-        IndexKey,
+        memcmp_key_bytes, memcmp_place_of, IndexKey, MemcmpPlace,
     },
     crate::plugin::message::{Message, MessageAccountInfo},
     solana_pubkey::Pubkey,
@@ -307,6 +307,7 @@ impl ClaimPlacement {
             IndexKey::Transaction(account_key) => {
                 Self::Keyed(account_key.to_bytes(), ClaimRole::Transaction)
             }
+            IndexKey::Memcmp(key_bytes) => Self::Keyed(*key_bytes, ClaimRole::Memcmp),
             IndexKey::Slots => Self::KindRow(0),
             IndexKey::Entries => Self::KindRow(1),
             IndexKey::UpdateParent => Self::KindRow(2),
@@ -339,6 +340,8 @@ pub struct KeyClaimIndex {
     kind_rows: Vec<u64>,
     role_claim_counts: [usize; CLAIM_ROLE_COUNT],
     kind_claim_counts: [usize; KIND_ROW_KEYS.len()],
+    /// The memcmp places with a claim, each with its claim count. An account update probes each.
+    claimed_memcmp_places: Vec<(MemcmpPlace, usize)>,
     /// The candidate slots of the message being delivered; all zero between messages.
     hit_words: Vec<u64>,
 }
@@ -371,6 +374,9 @@ impl KeyClaimIndex {
                     .claiming_slots
                     .add_slot(claimed_bucket.claim_ref, claiming_slot);
                 self.role_claim_counts[claim_role as usize] += 1;
+                if let IndexKey::Memcmp(key_bytes) = index_key {
+                    self.count_memcmp_claim(memcmp_place_of(key_bytes));
+                }
                 table_grew
             }
             ClaimPlacement::KindRow(kind_row_number) => {
@@ -410,6 +416,30 @@ impl KeyClaimIndex {
             claim_released,
             "no claim of {index_key:?} for slot {released_slot}"
         );
+        if let (true, IndexKey::Memcmp(key_bytes)) = (claim_released, index_key) {
+            self.uncount_memcmp_claim(memcmp_place_of(key_bytes));
+        }
+    }
+
+    /// Counts a claim of a key at `memcmp_place`. The first one makes account updates probe it.
+    fn count_memcmp_claim(&mut self, memcmp_place: MemcmpPlace) {
+        let claimed_place = self
+            .claimed_memcmp_places
+            .iter_mut()
+            .find(|(claimed_place, _)| *claimed_place == memcmp_place);
+        match claimed_place {
+            Some((_, claim_count)) => *claim_count += 1,
+            None => self.claimed_memcmp_places.push((memcmp_place, 1)),
+        }
+    }
+
+    /// Takes back one claim of a key at `memcmp_place`. The last one ends the probes of it.
+    fn uncount_memcmp_claim(&mut self, memcmp_place: MemcmpPlace) {
+        self.claimed_memcmp_places
+            .retain_mut(|(claimed_place, claim_count)| {
+                *claim_count -= usize::from(*claimed_place == memcmp_place);
+                *claim_count > 0
+            });
     }
 
     fn kind_row_mut(&mut self, kind_row_number: usize) -> &mut [u64] {
@@ -469,7 +499,7 @@ impl KeyClaimIndex {
         }
     }
 
-    /// An account probes its pubkey and its owner.
+    /// An account probes its pubkey, its owner, and its bytes at each claimed memcmp place.
     #[inline(always)]
     fn gather_account_hits(&mut self, account_info: &MessageAccountInfo) -> bool {
         let mut found_claims = false;
@@ -478,6 +508,19 @@ impl KeyClaimIndex {
         }
         if self.role_claim_counts[ClaimRole::Owner as usize] > 0 {
             found_claims |= self.mark_pair(account_info.owner.as_array(), ClaimRole::Owner);
+        }
+        for place_number in 0..self.claimed_memcmp_places.len() {
+            let (memcmp_place, _) = self.claimed_memcmp_places[place_number];
+            let placed_bytes = account_info
+                .data
+                .get(memcmp_place.offset as usize..)
+                .and_then(|data_from_place| {
+                    data_from_place.get(..usize::from(memcmp_place.length))
+                });
+            if let Some(placed_bytes) = placed_bytes {
+                let key_bytes = memcmp_key_bytes(memcmp_place, placed_bytes);
+                found_claims |= self.mark_pair(&key_bytes, ClaimRole::Memcmp);
+            }
         }
         found_claims
     }
@@ -540,6 +583,7 @@ impl KeyClaimIndex {
                     ClaimRole::Account => IndexKey::Account(held_pubkey),
                     ClaimRole::Owner => IndexKey::Owner(held_pubkey),
                     ClaimRole::Transaction => IndexKey::Transaction(held_pubkey),
+                    ClaimRole::Memcmp => IndexKey::Memcmp(held_bucket.table_key),
                 });
             }
         });

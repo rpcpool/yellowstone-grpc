@@ -423,7 +423,8 @@ impl Filter {
     /// Each part of the filter needs keys that every message it matches carries:
     ///
     /// - an account filter: its `account` list without a cuckoo filter, else its `owner` list when
-    ///   it has no memcmp;
+    ///   it has no memcmp, else the first bytes of its longest memcmp when that has at least
+    ///   [`MIN_MEMCMP_KEY_LENGTH`](crate::reverse_index::MIN_MEMCMP_KEY_LENGTH) bytes;
     /// - a transaction or transaction status filter without `token_accounts`: the smallest of
     ///   its `account_required` keys, else its `account_include` list without a cuckoo filter;
     /// - a slot, entry, block meta or block footer filter: its kind's key, and an entry filter
@@ -439,7 +440,10 @@ impl Filter {
     /// [`MAX_INDEX_KEYS`](crate::reverse_index::MAX_INDEX_KEYS) distinct keys. A key that several
     /// parts list counts once. A filter that asks for nothing gets an empty list.
     pub fn index_keys(&self) -> Option<Vec<crate::reverse_index::IndexKey>> {
-        use crate::reverse_index::{IndexKey, MAX_INDEX_KEYS};
+        use crate::reverse_index::{
+            memcmp_key_bytes, IndexKey, MemcmpPlace, MAX_INDEX_KEYS, MAX_MEMCMP_PREFIX_LENGTH,
+            MIN_MEMCMP_KEY_LENGTH,
+        };
 
         /// Appends the index keys of one part of the filter to `index_keys`, unless the part
         /// alone lists more than [`MAX_INDEX_KEYS`] keys.
@@ -463,15 +467,32 @@ impl Filter {
             (added_index_keys.len() <= MAX_INDEX_KEYS).then(|| index_keys.extend(added_index_keys))
         }
 
+        /// The index key of the first bytes of the longest memcmp, or [`None`] when there is
+        /// none, it has fewer than [`MIN_MEMCMP_KEY_LENGTH`] bytes, or it starts past what a
+        /// [`MemcmpPlace`] holds.
+        fn longest_memcmp_key(memcmps: &[(usize, Vec<u8>)]) -> Option<IndexKey> {
+            let (memcmp_offset, memcmp_bytes) = memcmps
+                .iter()
+                .max_by_key(|(_, memcmp_bytes)| memcmp_bytes.len())
+                .filter(|(_, memcmp_bytes)| memcmp_bytes.len() >= MIN_MEMCMP_KEY_LENGTH)?;
+            let prefix_length = memcmp_bytes.len().min(MAX_MEMCMP_PREFIX_LENGTH);
+            let memcmp_place = MemcmpPlace {
+                offset: u32::try_from(*memcmp_offset).ok()?,
+                length: u8::try_from(prefix_length).ok()?,
+            };
+            let key_bytes = memcmp_key_bytes(memcmp_place, &memcmp_bytes[..prefix_length]);
+            Some(IndexKey::Memcmp(key_bytes))
+        }
+
         if !self.blocks.filters.is_empty() {
             return None;
         }
         let mut index_keys = Vec::new();
         for account_aggregate in self.accounts.aggregates() {
-            let has_memcmp = account_aggregate
+            let memcmps = account_aggregate
                 .account_state
                 .as_ref()
-                .is_some_and(|account_state| !account_state.memcmp.is_empty());
+                .map_or(&[][..], |account_state| &account_state.memcmp);
             match (
                 &account_aggregate.accounts,
                 &account_aggregate.accounts_cuckoo,
@@ -481,11 +502,11 @@ impl Filter {
                     &mut index_keys,
                     account_pubkeys.iter().copied().map(IndexKey::Account),
                 )?,
-                (_, _, Some(owner_pubkeys)) if !has_memcmp => try_extend(
+                (_, _, Some(owner_pubkeys)) if memcmps.is_empty() => try_extend(
                     &mut index_keys,
                     owner_pubkeys.iter().copied().map(IndexKey::Owner),
                 )?,
-                _ => return None,
+                _ => index_keys.push(longest_memcmp_key(memcmps)?),
             }
         }
         let transactions_filters = self.transactions.filters.iter();
