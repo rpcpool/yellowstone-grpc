@@ -49,6 +49,7 @@ pub mod bank_key_index;
 pub mod claimed_key_table;
 pub mod client_indexing;
 pub mod key_claim_index;
+pub mod memcmp_places;
 
 use {
     crate::{
@@ -85,6 +86,10 @@ use {
 pub use {
     bank_key_index::{BankKeyIndex, BankKeyIndexBuilder, HashedIndexKeys},
     client_indexing::ClientIndexing,
+    memcmp_places::{
+        memcmp_key_bytes, memcmp_place_of, MemcmpPlace, MemcmpPlaces, MAX_MEMCMP_PREFIX_LENGTH,
+        MIN_MEMCMP_KEY_LENGTH,
+    },
 };
 
 /// The most keys an indexed filter has; one with more stays on the broadcast. It bounds one
@@ -165,6 +170,9 @@ pub enum IndexKey {
     Owner(Pubkey),
     /// A transaction whose account keys hold this pubkey.
     Transaction(Pubkey),
+    /// An update of an account whose data holds the first bytes of a memcmp at the memcmp's
+    /// offset. The 32 bytes are those bytes and their place, from [`memcmp_key_bytes`].
+    Memcmp([u8; 32]),
     /// Any [`Message::Slot`].
     Slots,
     /// Any [`Message::Entry`].

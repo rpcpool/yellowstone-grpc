@@ -10,6 +10,14 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+# 2026-12-16
+
+- yellowstone-grpc-geyser 18.0.3
+
+### Misc
+
+- plugin: an account filter with a memcmp of 8 bytes or more is delivered through the index, so its client wakes only for accounts that hold those bytes.
+
 # 2026-12-15
 
 - yellowstone-grpc-geyser 18.0.2

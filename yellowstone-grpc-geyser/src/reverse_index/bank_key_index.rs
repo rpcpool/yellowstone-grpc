@@ -82,11 +82,15 @@ impl BankKeyIndexBuilder {
 }
 
 impl BankKeyIndex {
-    /// Hashes a client's index keys as every bank's key index knows them.
-    pub fn hash_index_keys(index_keys: &[IndexKey]) -> HashedIndexKeys {
-        HashedIndexKeys {
+    /// Hashes a client's index keys as every bank's key index knows them, or gives [`None`] when
+    /// one is a memcmp key: a bank's key index has none, so such a client reads every message.
+    pub fn hash_index_keys(index_keys: &[IndexKey]) -> Option<HashedIndexKeys> {
+        let has_memcmp_key = index_keys
+            .iter()
+            .any(|index_key| matches!(index_key, IndexKey::Memcmp(_)));
+        (!has_memcmp_key).then(|| HashedIndexKeys {
             key_hashes: index_keys.iter().map(hash_index_key).collect(),
-        }
+        })
     }
 
     /// Puts in `found_positions` the positions of the messages in `message_range` that carry
@@ -159,7 +163,8 @@ mod tests {
         message_range: Range<usize>,
     ) -> Vec<u32> {
         let mut found_positions = vec![u32::MAX; 3];
-        let hashed_index_keys = BankKeyIndex::hash_index_keys(index_keys);
+        let hashed_index_keys =
+            BankKeyIndex::hash_index_keys(index_keys).expect("keys that a bank indexes");
         bank_key_index.find_message_positions(
             &hashed_index_keys,
             &message_range,
