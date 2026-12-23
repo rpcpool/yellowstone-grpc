@@ -139,8 +139,10 @@ impl ProcessedOwner {
                     self.owner_indexes.take_index_change(index_change);
                 }
                 () = &mut self.index_slice_timer, if self.owner_indexes.has_index_work() => {
-                    self.owner_indexes
-                        .run_index_slice_and_reset_timer(self.index_slice_timer.as_mut());
+                    let index_slice_timer = self.index_slice_timer.as_mut();
+                    self.owner_indexes.run_index_slice_and_reset_timer(index_slice_timer, || {
+                        messages_rx.has_queued_item()
+                    });
                 }
             }
             self.update_indices();

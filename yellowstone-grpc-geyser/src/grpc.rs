@@ -25,20 +25,23 @@ use {
                     FilteredUpdate, FilteredUpdateDeshred, FilteredUpdateOneof, WeightScales,
                 },
                 name::FilterNames,
-                DeshredFilter, Filter,
+                DeshredFilter, Filter, FilterResult,
             },
             message::{CommitmentLevel, Message, MessageBlockMeta, SlotStatus},
             proto::geyser_server::{Geyser, GeyserServer},
         },
         ratelimit::{MethodRatelimiter, PrometheusRatelimitCallbacks},
         reverse_index::{
-            BankKeyIndex, ClientIndexing, IndexChange, IndexKey, IndexWorkLimits, LeaveOnDrop,
-            INDEX_KEYS_PER_STEP,
+            BankKeyIndex, ClientIndexing, IndexChange, IndexClaims, IndexKey, IndexWorkLimits,
+            LeaveOnDrop, INDEX_KEYS_PER_STEP,
         },
         stream::{tokio::BatchStreamUnboundedReceiver, BatchStream},
-        util::stream::{
-            load_aware_channel, LoadAwareReceiver, LoadAwareSender, SendError, TrySendError,
-            UnitWeigher, Weigher,
+        util::{
+            long_work::run_in_turn,
+            stream::{
+                load_aware_channel, LoadAwareReceiver, LoadAwareSender, SendError, TrySendError,
+                UnitWeigher, Weigher,
+            },
         },
         version::GrpcVersionInfo,
     },
@@ -383,6 +386,27 @@ pub struct SubscriberChannels {
     index_work_limits: IndexWorkLimits,
 }
 
+/// The most listed accounts a client's filter has without waiting in [`run_in_turn`].
+const MAX_SHORT_LIST: usize = 1_000;
+
+async fn build_filter(
+    request: &SubscribeRequest,
+    limits: &FilterLimits,
+    filter_names: &mut FilterNames,
+) -> FilterResult<Filter> {
+    let account_lists = request.accounts.values().map(|filter| &filter.account);
+    let transaction_filters = request.transactions.values();
+    let transaction_filters = transaction_filters.chain(request.transactions_status.values());
+    let include_lists = transaction_filters.map(|filter| &filter.account_include);
+    let listed_accounts: usize = account_lists.chain(include_lists).map(Vec::len).sum();
+    let mut build = || Filter::new(request, limits, filter_names);
+    if listed_accounts > MAX_SHORT_LIST {
+        run_in_turn(build).await
+    } else {
+        build()
+    }
+}
+
 impl SubscriberChannels {
     /// Creates the three broadcast channels, with indexing off.
     ///
@@ -469,34 +493,24 @@ impl SubscriberChannels {
             .map(|unsent_change| unsent_change.0)
     }
 
-    /// The index keys of `client_filter`, when indexing is on, in the [`Arc`] of
-    /// `held_index_keys` when the two lists are equal.
+    /// What `client_filter` claims in its owner's index, when indexing is on, or [`None`] when the
+    /// client stays on the broadcast.
     ///
-    /// An owner compares key lists by [`Arc`] only, so a client that keeps its keys keeps its
-    /// [`Arc`] too, and its owner replaces the indexed subscriber's filter in place.
-    ///
-    /// # Arguments
-    ///
-    /// * `client_filter` - The client's filter.
-    /// * `held_index_keys` - The key list the client holds, or [`None`].
-    ///
-    /// # Returns
-    ///
-    /// The keys from [`Filter::index_keys`], `held_index_keys` itself when it lists the same
-    /// keys, or [`None`] when indexing is off or [`Filter::index_keys`] gives [`None`].
-    pub fn index_keys(
+    /// An owner compares claims by [`Arc`] only, so a client with the same claims as before gets
+    /// `held_index_claims` back, and its owner replaces the subscriber's filter in place.
+    pub async fn index_claims(
         &self,
         client_filter: &Filter,
-        held_index_keys: Option<&Arc<[IndexKey]>>,
-    ) -> Option<Arc<[IndexKey]>> {
+        held_index_claims: Option<&Arc<IndexClaims>>,
+    ) -> Option<Arc<IndexClaims>> {
         self.index_change_txs.as_ref()?;
-        let listed_index_keys = client_filter.index_keys()?;
-        match held_index_keys {
-            Some(held_index_keys) if held_index_keys[..] == listed_index_keys[..] => {
-                Some(Arc::clone(held_index_keys))
-            }
-            _ => Some(listed_index_keys.into()),
-        }
+        let index_claims = if client_filter.listed_accounts() > MAX_SHORT_LIST {
+            run_in_turn(|| client_filter.index_claims()).await?
+        } else {
+            client_filter.index_claims()?
+        };
+        let held_index_claims = held_index_claims.filter(|held| ***held == index_claims);
+        Some(held_index_claims.map_or_else(|| Arc::new(index_claims), Arc::clone))
     }
 
     /// A guard that has the owners remove the client's indexed subscriber when the client's task
@@ -1801,7 +1815,9 @@ impl GrpcService {
             filter_names.try_clean();
 
             if let Err(error) =
-                match Filter::new(&subscribe_request, &config_filter_limits, &mut filter_names) {
+                match build_filter(&subscribe_request, &config_filter_limits, &mut filter_names)
+                    .await
+                {
                     Ok(filter) => {
                         if let Some(msg) = filter.get_pong_msg() {
                             if stream_tx.send(Ok(msg)).await.is_err() {
@@ -1950,10 +1966,13 @@ impl GrpcService {
         }
 
         let mut commitment = session.filter.get_commitment_level();
-        let index_keys = broadcast.index_keys(&session.filter, None);
+        let index_claims = broadcast.index_claims(&session.filter, None).await;
         let mut messages_rx = match from_slot {
             // A snapshot subscription does not replay.
             Some(from_slot) if !snapshot_requested => {
+                let index_keys = index_claims
+                    .as_ref()
+                    .and_then(|_| session.filter.index_keys());
                 let replay = Self::client_loop_replay(
                     &mut session,
                     &stream_tx,
@@ -1987,7 +2006,8 @@ impl GrpcService {
             _ => Some(broadcast.subscribe(commitment)),
         };
         session.client_live_tx = None;
-        let mut client_indexing = ClientIndexing::new(&session, &stream_tx, index_keys, &broadcast);
+        let mut client_indexing =
+            ClientIndexing::new(&session, &stream_tx, index_claims, &broadcast);
 
         'outer: loop {
             observe_subscriber_queue_size(
@@ -4703,6 +4723,10 @@ mod tests {
 
         impl BatchStream for StaleEmptyRead {
             type Item = BlockReconstructionMessage;
+
+            fn has_queued_item(&self) -> bool {
+                self.queue.has_queued_item()
+            }
 
             fn poll_recv_batch_with_buffer<B>(
                 self: Pin<&mut Self>,

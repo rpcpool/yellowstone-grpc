@@ -434,7 +434,9 @@ impl GrpcService {
                 }
                 // A Sleep reads Pending when the budget is spent, so the queue rule above holds.
                 () = &mut index_slice_timer, if owner_indexes.has_index_work() => {
-                    owner_indexes.run_index_slice_and_reset_timer(index_slice_timer.as_mut());
+                    owner_indexes.run_index_slice_and_reset_timer(index_slice_timer.as_mut(), || {
+                        messages_rx.has_queued_item()
+                    });
                 }
                 else => {
                     // No new messages and replay request channel closed, can only happen on shutdown
