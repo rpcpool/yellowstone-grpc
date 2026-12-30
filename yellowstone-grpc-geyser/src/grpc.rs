@@ -47,8 +47,9 @@ use {
     futures::{future::OptionFuture, Stream, StreamExt},
     log::{error, info},
     rustls::{
+        crypto::aws_lc_rs,
         pki_types::{pem::PemObject, PrivateKeyDer},
-        ServerConfig,
+        ConfigBuilder, ServerConfig, WantsVerifier,
     },
     solana_clock::{BankId, Slot, MAX_RECENT_BLOCKHASHES},
     std::{
@@ -1135,6 +1136,13 @@ pub enum TlsConfigLoadError {
     Notify(#[from] notify::Error),
 }
 
+/// Starts a TLS server config with the aws-lc-rs provider and rustls' default TLS versions.
+fn tls_server_config_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, rustls::Error>
+{
+    ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+}
+
 ///
 /// Loads TLS server configuration from the given `GrpcTlsConfig`. This is used for both the legacy `tls_config` field and the new `listen[].tls` field in the configuration. The `listen[].tls` field takes precedence over the legacy `tls_config` if both are set.
 ///
@@ -1150,7 +1158,7 @@ fn load_server_config_from_tls_config(
             let certified_key =
                 build_identity_certified_key(&identity.cert_path, &identity.key_path)?;
             let hot_resolver = Arc::new(HotResolvesServerCertUsingIdentity::from(certified_key));
-            let mut server_config = ServerConfig::builder()
+            let mut server_config = tls_server_config_builder()?
                 .with_no_client_auth()
                 .with_cert_resolver(
                     Arc::clone(&hot_resolver) as Arc<dyn rustls::server::ResolvesServerCert>
@@ -1223,7 +1231,7 @@ fn load_server_config_from_tls_config(
         } => {
             let resolver = build_sni_resolver_from_cert_dir(cert_dir.clone())?;
             let hot_resolver = Arc::new(HotResolvesServerCertUsingSni::from(resolver));
-            let mut server_config = ServerConfig::builder()
+            let mut server_config = tls_server_config_builder()?
                 .with_no_client_auth()
                 .with_cert_resolver(
                     Arc::clone(&hot_resolver) as Arc<dyn rustls::server::ResolvesServerCert>
@@ -1296,9 +1304,8 @@ impl GrpcService {
     ///
     /// # Panics
     ///
-    /// Panics if the legacy [`address`](ConfigGrpc::address) list is set and
-    /// [`tls_config`](ConfigGrpc::tls_config) names a certificate or key file that cannot be
-    /// read, or if a broadcast channel capacity in `config` is `0`.
+    /// Panics if a broadcast channel capacity in `config` is `0`, which
+    /// [`Config::load_from_file`](crate::config::Config::load_from_file) refuses.
     #[allow(clippy::type_complexity)]
     pub async fn create<St>(
         config: ConfigGrpc,
@@ -1321,17 +1328,14 @@ impl GrpcService {
                 log::warn!("Both tls_config and cert_dir are set; cert_dir will take precedence and tls_config will be ignored");
             }
             let mut maybe_tls_server_config = if let Some(tls) = &config.tls_config {
-                let cert_pem = std::fs::read(&tls.cert_path)
-                    .context("failed to read TLS cert file")
-                    .unwrap();
-                let key = std::fs::read(&tls.key_path)
-                    .context("failed to read TLS key file")
-                    .unwrap();
+                let cert_pem =
+                    std::fs::read(&tls.cert_path).context("failed to read TLS cert file")?;
+                let key = std::fs::read(&tls.key_path).context("failed to read TLS key file")?;
 
                 let cert_der =
                     CertificateDer::from_pem_slice(&cert_pem).context("tls cert_path")?;
                 let key_der = PrivateKeyDer::from_pem_slice(&key).context("tls key_path")?;
-                let mut server_config = ServerConfig::builder()
+                let mut server_config = tls_server_config_builder()?
                     .with_no_client_auth()
                     .with_single_cert(vec![cert_der], key_der)?;
                 // gRPC over TLS requires ALPN negotiation for HTTP/2.
@@ -1350,7 +1354,7 @@ impl GrpcService {
                 let dyn_resolver =
                     Arc::clone(&hot_resolver) as Arc<dyn rustls::server::ResolvesServerCert>;
 
-                let mut server_config = ServerConfig::builder()
+                let mut server_config = tls_server_config_builder()?
                     .with_no_client_auth()
                     .with_cert_resolver(dyn_resolver);
                 // gRPC over TLS requires ALPN negotiation for HTTP/2.
