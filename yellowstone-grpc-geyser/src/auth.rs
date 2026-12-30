@@ -200,6 +200,11 @@ impl SubscriptionRateLimits {
     pub const fn default_rate_limit() -> i32 {
         1000
     }
+
+    /// Whether a limit is `0`, which denies every request.
+    pub fn has_zero_limit(&self) -> bool {
+        self.default == 0 || self.methods.values().any(|limit| *limit == 0)
+    }
 }
 
 impl Default for SubscriptionRateLimits {
@@ -271,14 +276,20 @@ pub enum BuildRepositoryFromFileError {
 }
 
 impl FileBackedAuthConfig {
-    pub fn build_repository(
+    /// Reads the subscriptions from the file.
+    pub fn read_mappings(
         &self,
-    ) -> Result<ConstantSubscriptionRepository, BuildRepositoryFromFileError> {
+    ) -> Result<Vec<TokenSubscriptionInfoMapping>, BuildRepositoryFromFileError> {
         let file_content = std::fs::read_to_string(&self.subscription_resolver_path)
             .map_err(BuildRepositoryFromFileError::Io)?;
 
-        let mappings = serde_json::from_str::<Vec<TokenSubscriptionInfoMapping>>(&file_content)?;
-        let it = mappings.into_iter().map(|mapping| {
+        Ok(serde_json::from_str(&file_content)?)
+    }
+
+    pub fn build_repository(
+        &self,
+    ) -> Result<ConstantSubscriptionRepository, BuildRepositoryFromFileError> {
+        let it = self.read_mappings()?.into_iter().map(|mapping| {
             let key = SubscriptionKey {
                 host: mapping.host,
                 token: mapping.token,

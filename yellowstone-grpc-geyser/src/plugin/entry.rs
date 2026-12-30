@@ -144,10 +144,6 @@ impl GeyserPlugin for Plugin {
     /// Fails if the configuration cannot be loaded, the runtime or the file watcher cannot be
     /// built, or the Prometheus or gRPC service fails to start. If a service fails to start, it
     /// cancels the services already started.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a configuration that makes [`GrpcService::create`] panic.
     fn on_load(&mut self, config_file: &str, is_reload: bool) -> PluginResult<()> {
         let config = Config::load_from_file(config_file)?;
         let filter_limits = config.grpc.filter_limits.clone();

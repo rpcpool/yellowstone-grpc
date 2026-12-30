@@ -776,10 +776,14 @@ sF+HCDt5QXFY9Up3hhtWqKee6Sfd+kGC2cUKNhTZ2Q5VAc4uzJ7TpBU/DX6W+DU0
         init_crypto_provider();
         let (certs, key) = load_test_cert_and_key();
 
-        let server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("server cert and key should build server TLS config");
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("default TLS versions should be supported")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server cert and key should build server TLS config");
 
         TlsAcceptor::from(Arc::new(server_config))
     }
@@ -792,9 +796,13 @@ sF+HCDt5QXFY9Up3hhtWqKee6Sfd+kGC2cUKNhTZ2Q5VAc4uzJ7TpBU/DX6W+DU0
             .add(certs[0].clone())
             .expect("root store should accept test certificate");
 
-        let client_config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("default TLS versions should be supported")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
 
         TlsConnector::from(Arc::new(client_config))
     }

@@ -2566,19 +2566,13 @@ impl FilterAccountsDataSlice {
             })
             .collect::<FilterResult<Vec<_>>>()?;
 
-        for (i, slice_a) in slices.iter().enumerate() {
-            // check order
-            for slice_b in slices[i + 1..].iter() {
-                if slice_a.start > slice_b.start {
-                    return Err(FilterError::CreateDataSliceOutOfOrder);
-                }
+        // Comparing adjacent slices is enough: one past the previous slice is past all earlier ones.
+        for (previous_slice, next_slice) in slices.iter().zip(slices.iter().skip(1)) {
+            if previous_slice.start > next_slice.start {
+                return Err(FilterError::CreateDataSliceOutOfOrder);
             }
-
-            // check overlap
-            for slice_b in slices[0..i].iter() {
-                if slice_a.start < slice_b.end {
-                    return Err(FilterError::CreateDataSliceOverlap);
-                }
+            if previous_slice.end > next_slice.start {
+                return Err(FilterError::CreateDataSliceOverlap);
             }
         }
 

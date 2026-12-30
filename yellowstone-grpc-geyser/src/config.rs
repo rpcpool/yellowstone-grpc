@@ -8,10 +8,12 @@ use {
                 DEFAULT_TRANSACTION_DATA_UNIT,
             },
         },
+        util::cpu_core_affinity::set_thread_affinity,
     },
     agave_geyser_plugin_interface::geyser_plugin_interface::{
         GeyserPluginError, Result as PluginResult,
     },
+    anyhow::{anyhow, ensure, Context as _},
     bytesize::ByteSize,
     serde::{de, Deserialize, Deserializer},
     std::{
@@ -20,6 +22,7 @@ use {
         fs::read_to_string,
         net::SocketAddr,
         num::NonZeroUsize,
+        ops::RangeInclusive,
         path::{Path, PathBuf},
         str::FromStr,
         time::Duration,
@@ -31,6 +34,9 @@ use {
 
 pub const DEFAULT_TRITON_AUTH_MAX_CONCURRENT_REQUESTS: NonZeroUsize =
     NonZeroUsize::new(1000).unwrap();
+
+/// The auth cache panics on a longer duration, and a clock overflows on a far longer one.
+const MAX_DURATION: Duration = Duration::from_secs(365_000 * 24 * 3_600);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,15 +57,134 @@ pub struct Config {
 
 impl Config {
     fn load_from_str(config: &str) -> PluginResult<Self> {
-        serde_json::from_str(config).map_err(|error| GeyserPluginError::ConfigFileReadError {
-            msg: error.to_string(),
-        })
+        let config: Self = serde_json::from_str(config).map_err(|error| {
+            GeyserPluginError::ConfigFileReadError {
+                msg: error.to_string(),
+            }
+        })?;
+        config
+            .validate_settings()
+            .map_err(|error| GeyserPluginError::ConfigFileReadError {
+                msg: format!("{error:#}"),
+            })?;
+        Ok(config)
     }
 
     pub fn load_from_file<P: AsRef<Path>>(file: P) -> PluginResult<Self> {
         let config = read_to_string(file).map_err(GeyserPluginError::ConfigFileOpenError)?;
         Self::load_from_str(&config)
     }
+
+    /// Refuses the values that would panic later, in the plugin or in a client's request, and
+    /// rate limits of `0`, which deny every request.
+    ///
+    /// # Errors
+    ///
+    /// Names the setting and the values it accepts.
+    fn validate_settings(&self) -> anyhow::Result<()> {
+        // These are allocated up front. A far larger one overflows its size in bytes.
+        const MAX_ENTRIES: usize = u32::MAX as usize;
+        // The largest window HTTP/2 allows.
+        const MAX_HTTP2_WINDOW: u32 = i32::MAX as u32;
+
+        // Names each setting by its path in the config.
+        macro_rules! check_range {
+            ($allowed_range:expr, [$($setting:expr),+ $(,)?]) => {
+                $(ensure_in_range(stringify!($setting), $setting, $allowed_range)?;)+
+            };
+        }
+
+        let Self { tokio, grpc, .. } = self;
+        check_range!(
+            1..=MAX_ENTRIES,
+            [
+                tokio.worker_threads,
+                grpc.channel_capacity,
+                grpc.processed_broadcast_capacity,
+                grpc.confirmed_broadcast_capacity,
+                grpc.finalized_broadcast_capacity,
+                grpc.contact_info_channel_capacity,
+                grpc.capacities.internal_processed_channel_capacity,
+                grpc.capacities.internal_confirmed_channel_capacity,
+                grpc.capacities.internal_finalized_channel_capacity,
+            ]
+        );
+        check_range!(
+            1..=Semaphore::MAX_PERMITS,
+            [
+                grpc.capacities.geyser_subscriber_weight_capacity,
+                grpc.capacities.deshred_channel_capacity,
+                grpc.capacities.contact_info_channel_capacity,
+            ]
+        );
+        // Not used while the snapshot is off.
+        if grpc.snapshot_plugin_channel_capacity.is_some() {
+            check_range!(
+                1..=Semaphore::MAX_PERMITS,
+                [grpc.snapshot_client_channel_capacity]
+            );
+        }
+        check_range!(0..=Semaphore::MAX_PERMITS, [grpc.unary_concurrency_limit]);
+        check_range!(
+            0..=MAX_ENTRIES,
+            [
+                grpc.snapshot_plugin_channel_capacity,
+                grpc.filter_names_size_limit,
+            ]
+        );
+        check_range!(0..=MAX_ENTRIES as u64, [grpc.replay_stored_slots]);
+        check_range!(
+            0..=MAX_HTTP2_WINDOW,
+            [
+                grpc.server_initial_connection_window_size,
+                grpc.server_initial_stream_window_size,
+            ]
+        );
+        check_range!(
+            Duration::ZERO..=MAX_DURATION,
+            [
+                grpc.filter_apply_interval,
+                grpc.reverse_index_interval,
+                grpc.reverse_index_budget,
+                grpc.server_http2_keepalive_interval,
+                grpc.server_http2_keepalive_timeout,
+            ]
+        );
+
+        if let Some(tokio_cpus) = &tokio.affinity {
+            // The runtime's workers panic if the host refuses these cores, so a thread tries them.
+            std::thread::scope(|scope| scope.spawn(|| set_thread_affinity(tokio_cpus)).join())
+                .expect("set_thread_affinity does not panic")
+                .map_err(|error| anyhow!("tokio.affinity does not work on this host: {error}"))?;
+        }
+
+        for (listener_index, listen_config) in grpc.listen.iter().flatten().enumerate() {
+            if let Some(auth_config) = &listen_config.auth {
+                auth_config
+                    .validate_settings()
+                    .with_context(|| format!("grpc.listen[{listener_index}].auth"))?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Fails if a setting is outside `allowed_range`. One that is not set passes.
+fn ensure_in_range<T: fmt::Debug + PartialOrd>(
+    setting_name: &str,
+    setting_value: impl Into<Option<T>>,
+    allowed_range: RangeInclusive<T>,
+) -> anyhow::Result<()> {
+    if let Some(setting_value) = setting_value.into() {
+        ensure!(
+            allowed_range.contains(&setting_value),
+            "{setting_name} must be between {:?} and {:?}, got {setting_value:?}",
+            allowed_range.start(),
+            allowed_range.end()
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -512,6 +637,7 @@ pub struct RatelimitConfig {
     ///
     /// The maximum number of hits allowed within the specified time window.
     /// A negative value indicates that there is no limit, and all requests will be allowed.
+    /// `0` fails to load, except with `trusted-metadata`, which does not use this setting.
     ///
     #[serde(
         default = "RatelimitConfig::default_max_hits",
@@ -621,6 +747,60 @@ impl HttpBackedBillingConfig {
 impl AuthConfig {
     pub fn default_ratelimit() -> Option<RatelimitConfig> {
         Some(RatelimitConfig::default())
+    }
+
+    /// See [`Config::validate_settings`].
+    fn validate_settings(&self) -> anyhow::Result<()> {
+        match &self.kind {
+            AuthKind::Http(http_auth) => {
+                ensure!(
+                    matches!(
+                        http_auth.subscription_resolver_url.scheme(),
+                        "http" | "https"
+                    ),
+                    "subscription_resolver_url must start with http:// or https://"
+                );
+                ensure_in_range(
+                    "subscription_resolution_cache_ttl",
+                    http_auth.subscription_resolution_cache_ttl,
+                    Duration::ZERO..=MAX_DURATION,
+                )?;
+                ensure_in_range(
+                    "max_concurrent_auth_requests",
+                    http_auth.max_concurrent_auth_requests.get(),
+                    1..=Semaphore::MAX_PERMITS,
+                )?;
+            }
+            AuthKind::File(file_auth) => {
+                let token_mappings = file_auth
+                    .read_mappings()
+                    .context("subscription_resolver_path")?;
+                for token_mapping in token_mappings {
+                    let subscription_info = token_mapping.subscription_info;
+                    let ratelimits = subscription_info.ratelimits.unwrap_or_default();
+                    ensure!(
+                        self.ratelimit.is_none() || !ratelimits.has_zero_limit(),
+                        "subscription_resolver_path: {} has a rate limit of 0, use -1 for no limit",
+                        subscription_info.subscription_id
+                    );
+                }
+            }
+            // It brings its own limits, so nothing reads `ratelimit.default_max_hits`.
+            AuthKind::TrustedMetadata(_) => return Ok(()),
+        }
+
+        if let Some(ratelimit) = &self.ratelimit {
+            ensure!(
+                ratelimit.default_max_hits != 0,
+                "ratelimit.default_max_hits must not be 0, use -1 for no limit"
+            );
+            ensure_in_range(
+                "ratelimit.window",
+                ratelimit.window,
+                Duration::ZERO..=MAX_DURATION,
+            )?;
+        }
+        Ok(())
     }
 }
 
