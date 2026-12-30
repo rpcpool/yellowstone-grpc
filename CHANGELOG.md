@@ -10,6 +10,22 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+# 2026-12-30
+
+- yellowstone-grpc-geyser 18.0.3
+
+### Fixes
+
+- plugin: config values that would panic later, such as a capacity of `0`, now fail at load with an error that names the setting.
+
+- plugin: a resolved rate limit of `0` now denies the request instead of breaking the listener for every client.
+
+- plugin: the check of a request's `accounts_data_slice` list is much faster for long lists.
+
+### Misc
+
+- plugin: update dependencies
+
 # 2026-12-15
 
 - yellowstone-grpc-geyser 18.0.2

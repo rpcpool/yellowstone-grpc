@@ -158,13 +158,23 @@ impl MethodRatelimiter {
         }
         let ratelimit = window_key.ratelimit;
 
-        assert!(
-            ratelimit > 0,
-            "ratelimit must be positive, got {} for subscriber {} and method {}",
-            ratelimit,
-            subscription_info.subscription_id,
-            request.uri().path(),
-        );
+        let exhausted = || {
+            log::warn!(
+                "rate limit exceeded for subscriber {} and method {}",
+                subscription_info.subscription_id,
+                request.uri().path(),
+            );
+            metrics::incr_method_ratelimited_count(
+                &subscription_info.subscription_id,
+                request.uri().path(),
+            );
+            tonic::Status::resource_exhausted("rate limit exceeded")
+        };
+
+        if ratelimit == 0 {
+            return Err(exhausted());
+        }
+
         let mut state = self
             .shared
             .active_windows_map
@@ -180,21 +190,9 @@ impl MethodRatelimiter {
         let decision = state.limiter.check_at(now);
         state.last_seen = now;
 
-        decision
-            .allowed
-            .then_some(())
-            .ok_or_else(|| tonic::Status::resource_exhausted("rate limit exceeded"))
-            .inspect_err(|_| {
-                log::warn!(
-                    "rate limit exceeded for subscriber {} and method {}",
-                    subscription_info.subscription_id,
-                    request.uri().path(),
-                );
-                crate::metrics::incr_method_ratelimited_count(
-                    &subscription_info.subscription_id,
-                    request.uri().path(),
-                );
-            })?;
+        if !decision.allowed {
+            return Err(exhausted());
+        }
 
         Ok(request)
     }
@@ -244,6 +242,113 @@ mod tests {
         let now = std::time::Instant::now();
         let result = limiter.inner_call(request, now);
         assert!(result.is_ok());
+        assert_eq!(limiter.active_window_count(), 0);
+    }
+
+    #[test]
+    fn zero_limits_deny_without_allocating_windows() {
+        let mut limiter = MethodRatelimiter::new(0, Duration::from_secs(10));
+        let path = "/geyser.Geyser/GetVersion";
+        let now = std::time::Instant::now();
+
+        for ratelimits in [
+            Some(SubscriptionRateLimits {
+                default: 10,
+                methods: HashMap::from([(path.to_string(), 0)]),
+            }),
+            Some(SubscriptionRateLimits {
+                default: 0,
+                methods: HashMap::new(),
+            }),
+            None,
+        ] {
+            let denied = SubscriptionInfo {
+                subscription_id: "denied".to_string(),
+                ratelimits,
+            };
+            let err = limiter
+                .inner_call(make_request(path, Some(denied)), now)
+                .expect_err("zero must deny the request");
+            assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+            assert_eq!(limiter.active_window_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_limit_does_not_block_the_next_authenticated_subscriber() {
+        use {
+            crate::auth::ConstantSubscriptionRepository,
+            tower::{service_fn, Layer, Service, ServiceExt},
+            yellowstone_grpc_tools::server::tonic::{
+                auth::service::AuthLayer, interceptor::HttpInterceptorLayer,
+            },
+        };
+
+        let path = "/geyser.Geyser/GetVersion";
+        let subscribers = [("denied", 0), ("allowed", 1)].map(|(id, limit)| {
+            (
+                ("example.com", id).into(),
+                SubscriptionInfo {
+                    subscription_id: id.to_string(),
+                    ratelimits: Some(SubscriptionRateLimits {
+                        default: 0,
+                        methods: HashMap::from([(path.to_string(), limit)]),
+                    }),
+                },
+            )
+        });
+        let auth = ConstantSubscriptionRepository::create_from_iter(subscribers);
+        let inner = service_fn(|req: http::Request<()>| async move {
+            assert_eq!(
+                req.extensions()
+                    .get::<SubscriptionInfo>()
+                    .unwrap()
+                    .subscription_id,
+                "allowed"
+            );
+            Ok::<_, std::convert::Infallible>(http::Response::new(tonic::body::Body::empty()))
+        });
+        let limited = HttpInterceptorLayer::new(MethodRatelimiter::default()).layer(inner);
+        let mut service = AuthLayer::new(auth, 1).layer(limited);
+        let request = |id: &str| {
+            http::Request::builder()
+                .uri(format!("https://example.com{path}"))
+                .header("x-token", id)
+                .body(())
+                .unwrap()
+        };
+
+        let denied = service
+            .ready()
+            .await
+            .unwrap()
+            .call(request("denied"))
+            .await
+            .unwrap();
+        assert_eq!(denied.headers()[tonic::Status::GRPC_STATUS], "8");
+        let allowed = service
+            .ready()
+            .await
+            .unwrap()
+            .call(request("allowed"))
+            .await
+            .unwrap();
+        assert!(!allowed.headers().contains_key(tonic::Status::GRPC_STATUS));
+    }
+
+    #[test]
+    fn negative_method_limit_bypasses_a_zero_default() {
+        let mut limiter = MethodRatelimiter::default();
+        let path = "/geyser.Geyser/Subscribe";
+        let info = SubscriptionInfo {
+            subscription_id: "unlimited".to_string(),
+            ratelimits: Some(SubscriptionRateLimits {
+                default: 0,
+                methods: HashMap::from([(path.to_string(), -1)]),
+            }),
+        };
+
+        assert!(limiter.call(make_request(path, Some(info))).is_ok());
         assert_eq!(limiter.active_window_count(), 0);
     }
 
