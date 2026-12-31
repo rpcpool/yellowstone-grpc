@@ -245,16 +245,25 @@ impl<T: Hash, S: BuildHasher> CuckooFilter<T, S> {
 
         let mut i = i1;
         let mut fp = fp;
+        let mut kicked_slots = [0; MAX_KICKS];
 
-        for n in 0..MAX_KICKS {
+        for (n, kicked_slot) in kicked_slots.iter_mut().enumerate() {
             let slot = (n + fp as usize) % ENTRIES_PER_BUCKET;
             std::mem::swap(&mut fp, &mut self.buckets[i][slot]);
+            *kicked_slot = slot;
 
             i ^= self.index(self.hash(&fp));
 
             if self.try_insert_to_bucket(i, fp) {
                 return Ok(());
             }
+        }
+
+        // Undo the kicks, newest first. Otherwise the fingerprint still in hand,
+        // which belongs to an earlier item, is dropped from the table.
+        for &slot in kicked_slots.iter().rev() {
+            i ^= self.index(self.hash(&fp));
+            std::mem::swap(&mut fp, &mut self.buckets[i][slot]);
         }
 
         Err(TableFullError)
@@ -509,6 +518,24 @@ mod tests {
             }
         }
         assert!(table_full_seen, "expected TableFull error");
+    }
+
+    #[test]
+    fn failed_insert_leaves_filter_unchanged() {
+        let mut filter = CuckooFilter::<u64>::with_capacity(10).unwrap();
+        let mut inserted = Vec::new();
+
+        let before = loop {
+            let before = ProtoCuckooFilter::from(&filter);
+            let item = inserted.len() as u64;
+            if filter.insert(&item).is_err() {
+                break before;
+            }
+            inserted.push(item);
+        };
+
+        assert!(inserted.iter().all(|item| filter.contains(item)));
+        assert_eq!(ProtoCuckooFilter::from(&filter).data, before.data);
     }
 
     #[test]
