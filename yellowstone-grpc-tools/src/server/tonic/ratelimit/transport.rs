@@ -162,12 +162,12 @@ impl<IO> Drop for RateLimitedIO<IO> {
     fn drop(&mut self) {
         if let Some(remote_peer_ip) = &self.remote_peer {
             let mut guard = self.active_conn_map.lock().unwrap();
-            let new_val = guard
+            let count = guard
                 .get_mut(&remote_peer_ip.ip())
                 .expect("should have an entry for the remote peer IP on drop");
-            let new_val = new_val.checked_sub(1).expect("should not underflow");
+            *count = count.checked_sub(1).expect("should not underflow");
 
-            if new_val == 0 {
+            if *count == 0 {
                 guard.remove(&remote_peer_ip.ip());
             }
         }
@@ -409,5 +409,30 @@ mod tests {
             &callbacks,
         )
         .expect("new connection should be accepted after drop");
+    }
+
+    #[test]
+    fn rate_limited_io_releases_one_slot_per_dropped_connection() {
+        let remote_addr: SocketAddr = "192.168.1.42:50051".parse().expect("valid socket addr");
+        let active_conn_map = Arc::new(Mutex::new(HashMap::new()));
+        let connect = || {
+            RateLimitedIO::try_new(
+                MockIo {
+                    remote_addr: Some(remote_addr),
+                },
+                2,
+                Arc::clone(&active_conn_map),
+                &NoopCallbacks,
+            )
+        };
+
+        let _long_lived = connect().expect("first connection should be accepted");
+        for _ in 0..3 {
+            // Dropped at the end of the statement, which must free the second slot.
+            connect().expect("connection should be accepted");
+        }
+
+        let guard = active_conn_map.lock().expect("poisoned mutex");
+        assert_eq!(guard.get(&remote_addr.ip()), Some(&1));
     }
 }
