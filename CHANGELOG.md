@@ -10,6 +10,10 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ## [Unreleased]
 
+### Misc
+
+- examples: update `google.golang.org/grpc` to 1.79.3 in the Go example (`CVE-2026-33186`).
+
 # 2026-12-15
 
 - yellowstone-grpc-geyser 18.0.2
