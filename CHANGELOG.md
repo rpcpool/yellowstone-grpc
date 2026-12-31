@@ -12,7 +12,7 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ### Misc
 
-- examples: update `google.golang.org/grpc` to 1.79.3 in the Go example (`CVE-2026-33186`).
+- examples: update `google.golang.org/grpc` to 1.83.2 in the Go example (`CVE-2026-33186`, `CVE-2026-84303`, `CVE-2026-84304`, `CVE-2026-84445`, `GHSA-hrxh-6v49-42gf`). The example now needs Go 1.25.
 
 # 2026-12-15
 
