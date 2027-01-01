@@ -15,11 +15,11 @@ use {
     bytesize::ByteSize,
     serde::{de, Deserialize, Deserializer},
     std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         fmt,
         fs::read_to_string,
         net::SocketAddr,
-        num::NonZeroUsize,
+        num::{NonZeroU64, NonZeroUsize},
         path::{Path, PathBuf},
         str::FromStr,
         time::Duration,
@@ -450,8 +450,20 @@ pub struct ConfigGrpc {
     )]
     pub ip_conncur_rate_limit: u64,
 
+    /// Per-client method limits shared across listeners.
+    #[serde(default)]
+    pub global_method_ratelimit: Option<GlobalMethodRatelimitConfig>,
+
     #[serde(default)]
     pub listen: Option<Vec<ListenConfig>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalMethodRatelimitConfig {
+    #[serde(default = "RatelimitConfig::default_window", with = "humantime_serde")]
+    pub window: Duration,
+    pub methods: HashMap<String, NonZeroU64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
