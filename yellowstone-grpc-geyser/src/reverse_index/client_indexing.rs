@@ -11,7 +11,7 @@ use {
             BroadcastedMessage, ClientRequest, ClientSession, SubscribeSender, SubscriberChannels,
         },
         plugin::{filter::Filter, message::CommitmentLevel},
-        reverse_index::{IndexChange, IndexKey, IndexLeave, IndexedSubscriber, LeaveOnDrop},
+        reverse_index::{IndexChange, IndexClaims, IndexLeave, IndexedSubscriber, LeaveOnDrop},
     },
     std::sync::Arc,
     tokio::sync::{broadcast, mpsc, oneshot},
@@ -44,7 +44,7 @@ enum IndexJoinState {
 /// # Examples
 ///
 /// ```ignore
-/// let mut client_indexing = ClientIndexing::new(&session, &stream_tx, index_keys, &broadcast);
+/// let mut client_indexing = ClientIndexing::new(&session, &stream_tx, index_claims, &broadcast);
 /// client_indexing.send_join_step(&session, &mut messages_rx, &client_rx, commitment);
 /// if let Some(ready_rx) = client_indexing.ready_rx() {
 ///     let ready_answer = ready_rx.await;
@@ -62,7 +62,7 @@ pub struct ClientIndexing<'a> {
     subscriber_template: IndexedSubscriber,
     /// The index keys of the client's filter, or [`None`] when it has none, indexing is off, or
     /// the client's owner stopped.
-    index_keys: Option<Arc<[IndexKey]>>,
+    index_claims: Option<Arc<IndexClaims>>,
     /// Where the client stands in joining the index while it reads its broadcast receiver.
     index_join_state: IndexJoinState,
     /// Sends the client's last leave when it drops, or [`None`] when indexing is off.
@@ -77,8 +77,8 @@ impl<'a> ClientIndexing<'a> {
     /// * `session` - The client's session.
     /// * `stream_tx` - The client's Subscribe queue, which its indexed subscribers queue updates
     ///   into.
-    /// * `index_keys` - The index keys of the client's filter, from
-    ///   [`SubscriberChannels::index_keys`].
+    /// * `index_claims` - The index keys of the client's filter, from
+    ///   [`SubscriberChannels::index_claims`].
     /// * `broadcast` - The broadcast channels, and the owners' index change senders.
     ///
     /// # Returns
@@ -87,7 +87,7 @@ impl<'a> ClientIndexing<'a> {
     pub fn new(
         session: &ClientSession,
         stream_tx: &SubscribeSender,
-        index_keys: Option<Arc<[IndexKey]>>,
+        index_claims: Option<Arc<IndexClaims>>,
         broadcast: &'a SubscriberChannels,
     ) -> Self {
         Self {
@@ -98,7 +98,7 @@ impl<'a> ClientIndexing<'a> {
                 stream_tx,
                 &session.cancellation_token,
             ),
-            index_keys,
+            index_claims,
             index_join_state: IndexJoinState::Unprepared,
             leave_on_drop: broadcast.leave_on_drop(session.id),
         }
@@ -128,7 +128,7 @@ impl<'a> ClientIndexing<'a> {
         client_rx: &mpsc::UnboundedReceiver<ClientRequest<(Option<u64>, Filter)>>,
         commitment: CommitmentLevel,
     ) {
-        let (Some(broadcast_rx), Some(index_keys)) = (&*messages_rx, &self.index_keys) else {
+        let (Some(broadcast_rx), Some(index_claims)) = (&*messages_rx, &self.index_claims) else {
             return;
         };
         let awaits_answer = matches!(self.index_join_state, IndexJoinState::Preparing(_));
@@ -140,7 +140,7 @@ impl<'a> ClientIndexing<'a> {
                 let (ready_tx, ready_rx) = oneshot::channel();
                 let new_subscriber = self
                     .subscriber_template
-                    .with_filter(&session.filter, index_keys);
+                    .with_filter(&session.filter, index_claims);
                 let index_change = IndexChange::Prepare(new_subscriber, ready_tx);
                 self.broadcast.send_index_change(commitment, index_change);
                 self.index_join_state = IndexJoinState::Preparing(ready_rx);
@@ -148,7 +148,7 @@ impl<'a> ClientIndexing<'a> {
             IndexJoinState::Prepared => {
                 let new_subscriber = self
                     .subscriber_template
-                    .with_filter(&session.filter, index_keys);
+                    .with_filter(&session.filter, index_claims);
                 let index_change = IndexChange::Join(new_subscriber, messages_rx.take());
                 let unsent_change = self.broadcast.send_index_change(commitment, index_change);
                 // A stopped owner cannot take the join: the client keeps reading its receiver.
@@ -186,16 +186,18 @@ impl<'a> ClientIndexing<'a> {
         commitment: CommitmentLevel,
         commitment_new: CommitmentLevel,
     ) {
-        let index_keys_new = self
+        let index_claims_new = self
             .broadcast
-            .index_keys(&session.filter, self.index_keys.as_ref());
-        let subscriber_moved = commitment_new != commitment || index_keys_new != self.index_keys;
+            .index_claims(&session.filter, self.index_claims.as_ref())
+            .await;
+        let subscriber_moved =
+            commitment_new != commitment || index_claims_new != self.index_claims;
         if messages_rx.is_none() {
-            match &index_keys_new {
-                Some(index_keys_new) if !subscriber_moved => {
+            match &index_claims_new {
+                Some(index_claims_new) if !subscriber_moved => {
                     let new_subscriber = self
                         .subscriber_template
-                        .with_filter(&session.filter, index_keys_new);
+                        .with_filter(&session.filter, index_claims_new);
                     let index_change = IndexChange::Join(new_subscriber, None);
                     if self
                         .broadcast
@@ -227,7 +229,7 @@ impl<'a> ClientIndexing<'a> {
             self.broadcast.send_index_change(commitment, index_change);
             self.index_join_state = IndexJoinState::Unprepared;
         }
-        self.index_keys = index_keys_new;
+        self.index_claims = index_claims_new;
     }
 
     /// The receiver of the owner's answer to the client's preparation.
@@ -257,7 +259,7 @@ impl<'a> ClientIndexing<'a> {
         if ready_answer.is_ok() {
             self.index_join_state = IndexJoinState::Prepared;
         } else {
-            self.index_keys = None;
+            self.index_claims = None;
             self.index_join_state = IndexJoinState::Unprepared;
         }
     }

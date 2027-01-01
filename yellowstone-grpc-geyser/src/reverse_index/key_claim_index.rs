@@ -6,7 +6,7 @@ use {
         claimed_key_table::{ClaimRole, ClaimedKeyTable, CLAIM_ROLE_COUNT},
         IndexKey,
     },
-    crate::plugin::message::{Message, MessageAccountInfo},
+    crate::plugin::message::Message,
     solana_pubkey::Pubkey,
 };
 
@@ -441,11 +441,10 @@ impl KeyClaimIndex {
     }
 
     /// Sets the hit word bits of the slots that claim the keys the message carries, as
-    /// [`super::for_each_index_key`] lists them; `true` when a probe found a claim.
+    /// [`super::for_each_index_key`] lists them, and none for an account; `true` when a probe found a claim.
     #[inline(always)]
     pub fn gather_hit_slots(&mut self, delivered_message: &Message) -> bool {
         match delivered_message {
-            Message::Account(message_account) => self.gather_account_hits(&message_account.account),
             Message::Transaction(message_transaction) => {
                 if self.role_claim_counts[ClaimRole::Transaction as usize] == 0 {
                     return false;
@@ -467,19 +466,6 @@ impl KeyClaimIndex {
                 _ => false,
             },
         }
-    }
-
-    /// An account probes its pubkey and its owner.
-    #[inline(always)]
-    fn gather_account_hits(&mut self, account_info: &MessageAccountInfo) -> bool {
-        let mut found_claims = false;
-        if self.role_claim_counts[ClaimRole::Account as usize] > 0 {
-            found_claims |= self.mark_pair(account_info.pubkey.as_array(), ClaimRole::Account);
-        }
-        if self.role_claim_counts[ClaimRole::Owner as usize] > 0 {
-            found_claims |= self.mark_pair(account_info.owner.as_array(), ClaimRole::Owner);
-        }
-        found_claims
     }
 
     #[inline(always)]

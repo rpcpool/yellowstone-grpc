@@ -47,6 +47,8 @@ pub trait BatchStream {
     ) -> Poll<Option<usize>>
     where
         B: Buffer<Self::Item>;
+
+    fn has_queued_item(&self) -> bool;
 }
 
 pub struct NextBatch<'a, S, T, B> {
@@ -164,6 +166,10 @@ pub mod tokio {
     impl<T> BatchStream for BatchStreamReceiver<T> {
         type Item = T;
 
+        fn has_queued_item(&self) -> bool {
+            !self.inner.is_empty()
+        }
+
         fn poll_recv_batch_with_buffer<B>(
             self: Pin<&mut Self>,
             cx: &mut Context<'_>,
@@ -203,6 +209,10 @@ pub mod tokio {
 
     impl<T> BatchStream for BatchStreamUnboundedReceiver<T> {
         type Item = T;
+
+        fn has_queued_item(&self) -> bool {
+            !self.inner.is_empty()
+        }
 
         fn poll_recv_batch_with_buffer<B>(
             self: Pin<&mut Self>,

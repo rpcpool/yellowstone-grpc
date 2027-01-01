@@ -1,23 +1,28 @@
 use {
-    crate::plugin::{
-        filter::{
-            limits::{
-                FilterLimits, FilterLimitsAccounts, FilterLimitsBlockFooter, FilterLimitsBlocks,
-                FilterLimitsBlocksMeta, FilterLimitsCheckError, FilterLimitsDeshredTransactions,
-                FilterLimitsEntries, FilterLimitsSlots, FilterLimitsTransactions,
+    crate::{
+        plugin::{
+            filter::{
+                account_dictionary::{AccountDictionary, AccountPath, AccountPlace},
+                limits::{
+                    FilterLimits, FilterLimitsAccounts, FilterLimitsBlockFooter,
+                    FilterLimitsBlocks, FilterLimitsBlocksMeta, FilterLimitsCheckError,
+                    FilterLimitsDeshredTransactions, FilterLimitsEntries, FilterLimitsSlots,
+                    FilterLimitsTransactions,
+                },
+                message::{
+                    FilteredUpdate, FilteredUpdateBlock, FilteredUpdateDeshred,
+                    FilteredUpdateDeshredOneof, FilteredUpdateFilters, FilteredUpdateOneof,
+                    FilteredUpdates, FilteredUpdatesDeshred,
+                },
+                name::{FilterName, FilterNameError, FilterNames},
             },
             message::{
-                FilteredUpdate, FilteredUpdateBlock, FilteredUpdateDeshred,
-                FilteredUpdateDeshredOneof, FilteredUpdateFilters, FilteredUpdateOneof,
-                FilteredUpdates, FilteredUpdatesDeshred,
+                CommitmentLevel, Message, MessageAccount, MessageAccountInfo, MessageBlock,
+                MessageBlockFooter, MessageBlockMeta, MessageDeshredTransaction, MessageEntry,
+                MessageEntryUpdateParent, MessageSlot, MessageTransaction, SlotStatus,
             },
-            name::{FilterName, FilterNameError, FilterNames},
         },
-        message::{
-            CommitmentLevel, Message, MessageAccount, MessageAccountInfo, MessageBlock,
-            MessageBlockFooter, MessageBlockMeta, MessageDeshredTransaction, MessageEntry,
-            MessageEntryUpdateParent, MessageSlot, MessageTransaction, SlotStatus,
-        },
+        reverse_index::{IndexClaims, IndexKey, MAX_INDEX_KEYS},
     },
     base64::{engine::general_purpose::STANDARD as base64_engine, Engine},
     bytes::buf::BufMut,
@@ -218,6 +223,28 @@ pub struct BlocksFilterStats {
     pub exclude_len: usize,
 }
 
+/// Appends the index keys of one part of the filter to `index_keys`, unless the part
+/// alone lists more than [`MAX_INDEX_KEYS`] keys.
+///
+/// A part lists each of its keys once, so such a part never fits. A key that several
+/// parts list is appended once per part, and counts once after the final dedup.
+///
+/// # Arguments
+///
+/// * `index_keys` - The index keys so far.
+/// * `added_index_keys` - The index keys of one part, each listed once.
+///
+/// # Returns
+///
+/// `Some(())` once `added_index_keys` is appended, or [`None`] if it lists more than
+/// [`MAX_INDEX_KEYS`] keys.
+fn try_extend_index_keys(
+    index_keys: &mut Vec<IndexKey>,
+    added_index_keys: impl ExactSizeIterator<Item = IndexKey>,
+) -> Option<()> {
+    (added_index_keys.len() <= MAX_INDEX_KEYS).then(|| index_keys.extend(added_index_keys))
+}
+
 /// Aggregate statistics view across all filter groups.
 ///
 /// This is intended for diagnostics/telemetry and should not drive business logic decisions.
@@ -284,7 +311,6 @@ impl Filter {
         let accounts = self
             .accounts
             .aggregates()
-            .iter()
             .map(|aggregate| AccountFilterStats {
                 // `accounts.account` is indexed by pubkey -> set(filter_name).
                 // For complexity we need the inverse shape (filter_name -> count(pubkeys)),
@@ -390,7 +416,7 @@ impl Filter {
 
     pub fn get_metrics(&self) -> [(&'static str, usize); 8] {
         [
-            ("accounts", self.accounts.aggregates().len()),
+            ("accounts", self.accounts.aggregates().count()),
             ("slots", self.slots.filters.len()),
             ("transactions", self.transactions.filters.len()),
             (
@@ -402,7 +428,7 @@ impl Filter {
             ("blocks_meta", self.blocks_meta.filters.len()),
             (
                 "all",
-                self.accounts.aggregates().len()
+                self.accounts.aggregates().count()
                     + self.slots.filters.len()
                     + self.transactions.filters.len()
                     + self.transactions_status.filters.len()
@@ -438,35 +464,8 @@ impl Filter {
     /// part without such keys, or more than
     /// [`MAX_INDEX_KEYS`](crate::reverse_index::MAX_INDEX_KEYS) distinct keys. A key that several
     /// parts list counts once. A filter that asks for nothing gets an empty list.
-    pub fn index_keys(&self) -> Option<Vec<crate::reverse_index::IndexKey>> {
-        use crate::reverse_index::{IndexKey, MAX_INDEX_KEYS};
-
-        /// Appends the index keys of one part of the filter to `index_keys`, unless the part
-        /// alone lists more than [`MAX_INDEX_KEYS`] keys.
-        ///
-        /// A part lists each of its keys once, so such a part never fits. A key that several
-        /// parts list is appended once per part, and counts once after the final dedup.
-        ///
-        /// # Arguments
-        ///
-        /// * `index_keys` - The index keys so far.
-        /// * `added_index_keys` - The index keys of one part, each listed once.
-        ///
-        /// # Returns
-        ///
-        /// `Some(())` once `added_index_keys` is appended, or [`None`] if it lists more than
-        /// [`MAX_INDEX_KEYS`] keys.
-        fn try_extend(
-            index_keys: &mut Vec<IndexKey>,
-            added_index_keys: impl ExactSizeIterator<Item = IndexKey>,
-        ) -> Option<()> {
-            (added_index_keys.len() <= MAX_INDEX_KEYS).then(|| index_keys.extend(added_index_keys))
-        }
-
-        if !self.blocks.filters.is_empty() {
-            return None;
-        }
-        let mut index_keys = Vec::new();
+    pub fn index_keys(&self) -> Option<Vec<IndexKey>> {
+        let mut index_keys = self.index_keys_beside_accounts()?;
         for account_aggregate in self.accounts.aggregates() {
             let has_memcmp = account_aggregate
                 .account_state
@@ -477,17 +476,61 @@ impl Filter {
                 &account_aggregate.accounts_cuckoo,
                 &account_aggregate.owners,
             ) {
-                (Some(account_pubkeys), None, _) => try_extend(
+                (Some(account_pubkeys), None, _) => try_extend_index_keys(
                     &mut index_keys,
                     account_pubkeys.iter().copied().map(IndexKey::Account),
                 )?,
-                (_, _, Some(owner_pubkeys)) if !has_memcmp => try_extend(
+                (_, _, Some(owner_pubkeys)) if !has_memcmp => try_extend_index_keys(
                     &mut index_keys,
                     owner_pubkeys.iter().copied().map(IndexKey::Owner),
                 )?,
                 _ => return None,
             }
         }
+        index_keys.sort_unstable();
+        index_keys.dedup();
+        (index_keys.len() <= MAX_INDEX_KEYS).then_some(index_keys)
+    }
+
+    /// The number of accounts that the client's account filters list.
+    pub fn listed_accounts(&self) -> usize {
+        let filters = self.accounts.aggregates();
+        filters
+            .filter_map(|filter| Some(filter.accounts.as_ref()?.len()))
+            .sum()
+    }
+
+    /// What the client claims in its owner's index: the places of its account filters, and the
+    /// index keys of its other filters. [`None`] with a blocks filter, a filter that has nothing to
+    /// look up, or more than [`MAX_INDEX_KEYS`] listed accounts: such a client stays on the broadcast.
+    pub fn index_claims(&self) -> Option<IndexClaims> {
+        let index_keys = self.index_keys_beside_accounts()?;
+        if self.listed_accounts() > MAX_INDEX_KEYS {
+            return None;
+        }
+        let mut account_places = Vec::new();
+        for aggregate in self.accounts.aggregates() {
+            aggregate.for_each_place(|place| account_places.push(place));
+        }
+        if account_places.iter().any(|place| place.path.is_empty()) {
+            return None;
+        }
+        account_places.sort_unstable_by(|a, b| {
+            let names = || a.filter_name.as_ref().cmp(b.filter_name.as_ref());
+            a.path.cmp(&b.path).then_with(names)
+        });
+        Some(IndexClaims {
+            account_places,
+            index_keys,
+        })
+    }
+
+    /// The index keys of every filter but the account filters, sorted and without repeats.
+    fn index_keys_beside_accounts(&self) -> Option<Vec<IndexKey>> {
+        if !self.blocks.filters.is_empty() {
+            return None;
+        }
+        let mut index_keys = Vec::new();
         let transactions_filters = self.transactions.filters.iter();
         for (_, txn_filter) in transactions_filters.chain(&self.transactions_status.filters) {
             if txn_filter.token_accounts.is_some() {
@@ -498,7 +541,7 @@ impl Filter {
             } else if !txn_filter.account_include.is_empty() && txn_filter.account_cuckoo.is_none()
             {
                 let include_pubkeys = txn_filter.account_include.vec.iter().copied();
-                try_extend(&mut index_keys, include_pubkeys.map(IndexKey::Transaction))?;
+                try_extend_index_keys(&mut index_keys, include_pubkeys.map(IndexKey::Transaction))?;
             } else {
                 return None;
             }
@@ -520,10 +563,23 @@ impl Filter {
         }
         index_keys.sort_unstable();
         index_keys.dedup();
-        if index_keys.len() > MAX_INDEX_KEYS {
-            return None;
+        (index_keys.len() <= MAX_INDEX_KEYS).then_some(index_keys)
+    }
+
+    /// The update that tells the client of an account that the filters in `filters` match.
+    pub fn account_update(
+        &self,
+        message: &Arc<MessageAccount>,
+        filters: FilteredUpdateFilters,
+    ) -> FilteredUpdate {
+        FilteredUpdate {
+            filters,
+            message: FilteredUpdateOneof::account(
+                Arc::clone(message),
+                self.accounts_data_slice.clone(),
+            ),
+            created_at: message.created_at,
         }
-        Some(index_keys)
     }
 
     pub fn get_updates(
@@ -564,7 +620,7 @@ impl Filter {
 // A type of filtering condition is set to 'true' if the filter requires that condition to be satisfied. If a filter does not require a certain condition, it is set to 'false'.
 // The current filtering mechanism does not have an 'OR' condition. Everything listed inside of a single filter sent by the client has to be satisfied.
 #[derive(Debug, Clone)]
-struct FilterAccountAggregate {
+pub struct FilterAccountAggregate {
     pub filter_name: FilterName,
     pub txn_signature: Option<bool>,
     pub accounts: Option<FoldHashSet<Pubkey>>,
@@ -582,6 +638,43 @@ impl FilterAccountAggregate {
             accounts_cuckoo: None,
             owners: None,
             account_state: None,
+        }
+    }
+
+    /// Calls `visit` with each place that the filter has in an [`AccountDictionary`].
+    fn for_each_place(&self, mut visit: impl FnMut(AccountPlace)) {
+        let state = self.account_state.as_ref();
+        let listed_accounts = self.accounts.as_ref();
+        let listed_accounts = listed_accounts.filter(|_| self.accounts_cuckoo.is_none());
+        let has_unchecked = self.txn_signature.is_some()
+            || self.accounts_cuckoo.is_some()
+            || state.is_some_and(|state| state.token_account_state || !state.lamports.is_empty())
+            || listed_accounts.is_some() && (self.owners.is_some() || state.is_some());
+        let unchecked = has_unchecked.then(|| Arc::new(self.clone()));
+        let mut visit_path = |path| {
+            visit(AccountPlace {
+                path,
+                filter_name: self.filter_name.clone(),
+                unchecked: unchecked.clone(),
+            });
+        };
+        if let Some(accounts) = listed_accounts {
+            let paths = accounts.iter().copied().map(AccountPath::Account);
+            return paths.for_each(visit_path);
+        }
+        let mut memcmps = state.map_or(Vec::new(), |state| state.memcmp.clone());
+        memcmps.sort_by_key(|(_, bytes)| std::cmp::Reverse(bytes.len()));
+        let memcmps: Arc<[_]> = memcmps.into();
+        let mut visit_owner = |owner| {
+            visit_path(AccountPath::Conditions {
+                memcmps: Arc::clone(&memcmps),
+                owner,
+                data_size: state.and_then(|state| state.datasize),
+            });
+        };
+        match &self.owners {
+            Some(owners) => owners.iter().for_each(|owner| visit_owner(Some(*owner))),
+            None => visit_owner(None),
         }
     }
 
@@ -1339,7 +1432,11 @@ impl FilterAccountsStrategy {
 
 #[derive(Debug, Default, Clone)]
 struct FilterAccounts {
+    /// The filters that `dictionary` does not hold.
     strategy: FilterAccountsStrategy,
+    /// The filters without a list of accounts, when they are too many to compare one by one.
+    in_dictionary: Arc<[FilterAccountAggregate]>,
+    dictionary: Arc<AccountDictionary>,
 }
 
 impl FilterAccounts {
@@ -1398,13 +1495,42 @@ impl FilterAccounts {
             aggregates.push(filter_aggregate);
         }
 
-        Ok(Self {
-            strategy: FilterAccountsStrategy::build(aggregates),
-        })
+        Ok(Self::from_aggregates(aggregates))
     }
 
-    fn aggregates(&self) -> &[FilterAccountAggregate] {
-        self.strategy.aggregates()
+    fn from_aggregates(aggregates: Vec<FilterAccountAggregate>) -> Self {
+        let (mut in_dictionary, mut others): (Vec<_>, Vec<_>) = aggregates
+            .into_iter()
+            .partition(|aggregate| aggregate.accounts.is_none());
+        if in_dictionary.len() <= FilterAccountsStrategy::DIRECT_SCAN_LIMIT {
+            others.append(&mut in_dictionary);
+        }
+        let mut dictionary = AccountDictionary::default();
+        for aggregate in &in_dictionary {
+            aggregate.for_each_place(|place| dictionary.insert(0, &place));
+        }
+        Self {
+            strategy: FilterAccountsStrategy::build(others),
+            in_dictionary: in_dictionary.into(),
+            dictionary: Arc::new(dictionary),
+        }
+    }
+
+    fn aggregates(&self) -> impl Iterator<Item = &FilterAccountAggregate> {
+        self.strategy
+            .aggregates()
+            .iter()
+            .chain(self.in_dictionary.iter())
+    }
+
+    fn get_filters(&self, account: &MessageAccountInfo) -> FilteredUpdateFilters {
+        let mut filters = self.strategy.get_filters(account);
+        if !self.in_dictionary.is_empty() {
+            self.dictionary.find(account, &mut |entry| {
+                filters.push(entry.filter_name.clone())
+            });
+        }
+        filters
     }
 
     fn get_updates(
@@ -1412,7 +1538,7 @@ impl FilterAccounts {
         message: &Arc<MessageAccount>,
         accounts_data_slice: &FilterAccountsDataSlice,
     ) -> FilteredUpdates {
-        let filters = self.strategy.get_filters(&message.account);
+        let filters = self.get_filters(&message.account);
 
         filtered_updates_once_owned!(
             filters,
@@ -1423,7 +1549,7 @@ impl FilterAccounts {
 }
 
 #[derive(Debug, Default, Clone)]
-struct FilterAccountsState {
+pub struct FilterAccountsState {
     memcmp: Vec<(usize, Vec<u8>)>,
     datasize: Option<usize>,
     token_account_state: bool,
@@ -3898,7 +4024,7 @@ mod tests {
             2
         );
 
-        for (aggregate_index, aggregate) in filter.accounts.aggregates().iter().enumerate() {
+        for (aggregate_index, aggregate) in filter.accounts.aggregates().enumerate() {
             assert_eq!(
                 index.account_fallback.contains(aggregate_index),
                 aggregate.accounts.is_none() || aggregate.accounts_cuckoo.is_some()
@@ -5005,7 +5131,12 @@ mod parity_oracle {
 
                 for (message_index, message) in scenario.messages.iter().enumerate() {
                     let account = &message.account;
-                    let expected = oracle.get_filters(account);
+                    // A request's filters are in no fixed order, so only the set of names counts.
+                    let sorted = |mut filters: FilteredUpdateFilters| {
+                        filters.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+                        filters
+                    };
+                    let expected = sorted(oracle.get_filters(account));
 
                     let updates = filter.get_updates(&Message::Account(Arc::clone(message)), None);
                     assert!(
@@ -5019,7 +5150,7 @@ mod parity_oracle {
                         .map(|update| update.filters.clone())
                         .unwrap_or_default();
                     assert_eq!(
-                        actual,
+                        sorted(actual.clone()),
                         expected,
                         "{}: public output diverged from master semantics",
                         where_(message_index)
@@ -5028,24 +5159,22 @@ mod parity_oracle {
                     let linear = filter
                         .accounts
                         .aggregates()
-                        .iter()
                         .filter_map(|aggregate| aggregate.match_filter(account, None, None))
                         .collect::<FilteredUpdateFilters>();
                     assert_eq!(
-                        linear,
+                        sorted(linear),
                         expected,
                         "{}: linear scan diverged from master semantics",
                         where_(message_index)
                     );
 
-                    if let FilterAccountsStrategy::Indexed(index) = &filter.accounts.strategy {
-                        assert_eq!(
-                            index.get_filters(account),
-                            expected,
-                            "{}: indexed lookup diverged from master semantics",
-                            where_(message_index)
-                        );
-                    }
+                    let found = filter.accounts.get_filters(account);
+                    assert_eq!(
+                        sorted(found),
+                        expected,
+                        "{}: account matching diverged from master semantics",
+                        where_(message_index)
+                    );
 
                     let mut names = actual.iter().map(|n| n.as_ref()).collect::<Vec<_>>();
                     let before = names.len();
@@ -6884,5 +7013,119 @@ mod cuckoo_tests {
             );
             assert!(tx.transaction.token_owners_changed.get().is_none());
         }
+    }
+}
+#[cfg(test)]
+mod account_dictionary_tests {
+    use {super::*, crate::plugin::message::MessageAccountInfo, bytes::Bytes};
+
+    /// Random filters and accounts: the lookup finds exactly what one-by-one matching finds.
+    #[test]
+    fn finds_what_a_linear_scan_finds() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let key = |byte: usize| Pubkey::from([byte as u8; 32]);
+        let (mut looked_up, mut matches) = (0, 0);
+        for round in 0..3_000 {
+            let mut names = FilterNames::new(64, 100_000, std::time::Duration::from_secs(1));
+            let aggregates: Vec<_> = (0..random(60))
+                .map(|number| {
+                    let name = names.get(&format!("{round}-{number}")).unwrap();
+                    let mut aggregate = FilterAccountAggregate::new(name);
+                    let keys = |byte| Some([key(byte)].into_iter().collect());
+                    if random(6) == 0 {
+                        aggregate.accounts = keys(random(3));
+                    }
+                    if random(3) == 0 {
+                        aggregate.owners = keys(random(3));
+                    }
+                    if random(5) == 0 {
+                        aggregate.txn_signature = Some(random(2) == 0);
+                    }
+                    let memcmp = (0..random(3))
+                        .map(|_| (random(3), (0..random(3)).map(|_| random(2) as u8).collect()))
+                        .collect();
+                    aggregate.account_state = Some(FilterAccountsState {
+                        memcmp,
+                        datasize: (random(6) == 0).then(|| random(6)),
+                        ..Default::default()
+                    });
+                    aggregate
+                })
+                .collect();
+            let filter = FilterAccounts::from_aggregates(aggregates.clone());
+            looked_up += filter.in_dictionary.len();
+            // Five clients share one dictionary. One of them leaves again, and nothing of it stays.
+            let mut shared = AccountDictionary::default();
+            let mut all_places = Vec::new();
+            for (number, aggregate) in aggregates.iter().enumerate() {
+                aggregate.for_each_place(|place| all_places.push((number, place)));
+            }
+            let left_filters = |number: usize| number % 5 == 3;
+            for (number, place) in &all_places {
+                shared.insert(*number as u32 % 5, place);
+            }
+            for (_, place) in all_places
+                .iter()
+                .filter(|(number, _)| left_filters(*number))
+            {
+                shared.remove(3, place);
+            }
+            assert_eq!(filter.aggregates().count(), aggregates.len());
+            for _ in 0..20 {
+                let account = MessageAccountInfo {
+                    pubkey: key(random(3)),
+                    lamports: 1,
+                    owner: key(random(3)),
+                    executable: false,
+                    rent_epoch: 0,
+                    data: Bytes::from((0..random(6)).map(|_| random(2) as u8).collect::<Vec<_>>()),
+                    write_version: 1,
+                    txn_signature: (random(2) == 0).then(Signature::default),
+                    pre_encoded: std::sync::OnceLock::new(),
+                };
+                let sorted = |filters: FilteredUpdateFilters| {
+                    let mut names: Vec<_> = filters
+                        .iter()
+                        .map(|name| name.as_ref().to_owned())
+                        .collect();
+                    names.sort();
+                    names
+                };
+                let expected = aggregates
+                    .iter()
+                    .filter_map(|aggregate| aggregate.match_filter(&account, None, None))
+                    .collect();
+                let expected = sorted(expected);
+                matches += expected.len();
+                assert_eq!(sorted(filter.get_filters(&account)), expected);
+                let mut found = Vec::new();
+                shared.find(&account, &mut |entry| {
+                    found.push(entry.filter_name.as_ref().to_owned())
+                });
+                found.sort();
+                let staying = aggregates
+                    .iter()
+                    .enumerate()
+                    .filter(|(number, _)| !left_filters(*number));
+                let expected = staying
+                    .filter_map(|(_, aggregate)| aggregate.match_filter(&account, None, None));
+                assert_eq!(found, sorted(expected.collect()));
+            }
+            for (number, place) in all_places
+                .iter()
+                .filter(|(number, _)| !left_filters(*number))
+            {
+                shared.remove(*number as u32 % 5, place);
+            }
+            assert!(shared.is_empty());
+        }
+        println!("{looked_up} filters looked up, {matches} matches equal");
+        assert!(looked_up > 10_000 && matches > 10_000);
     }
 }

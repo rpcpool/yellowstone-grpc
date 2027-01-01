@@ -55,8 +55,12 @@ use {
         grpc::{BroadcastedMessage, SubscribeSender, SubscriberChannels},
         metrics,
         plugin::{
-            filter::Filter,
-            message::{CommitmentLevel, Message},
+            filter::{
+                account_dictionary::{AccountDictionary, AccountPlace},
+                message::{FilteredUpdate, FilteredUpdateFilters},
+                Filter,
+            },
+            message::{CommitmentLevel, Message, MessageAccount},
         },
         util::stream::TrySendError,
     },
@@ -175,6 +179,25 @@ pub enum IndexKey {
     BlocksMeta,
     /// Any [`Message::BlockFooter`].
     BlockFooter,
+}
+
+/// What a client claims in its owner's index, in the order of the claims.
+#[derive(Debug, Default, PartialEq)]
+pub struct IndexClaims {
+    /// The places of its account filters in the account dictionary.
+    pub account_places: Vec<AccountPlace>,
+    /// The index keys of its other filters, sorted and without repeats.
+    pub index_keys: Vec<IndexKey>,
+}
+
+impl IndexClaims {
+    pub const fn len(&self) -> usize {
+        self.account_places.len() + self.index_keys.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// A client's receiver on one commitment level's broadcast channel.
@@ -296,9 +319,8 @@ enum DeliveryFailure {
 /// ```ignore
 /// let subscriber_template =
 ///     IndexedSubscriber::new(session.id, &session.subscriber_id, &stream_tx, &cancellation_token);
-/// let index_keys: Arc<[IndexKey]> =
-///     client_filter.index_keys().expect("an indexable filter").into();
-/// let new_subscriber = subscriber_template.with_filter(&client_filter, &index_keys);
+/// let index_claims = Arc::new(client_filter.index_claims().expect("an indexable filter"));
+/// let new_subscriber = subscriber_template.with_filter(&client_filter, &index_claims);
 /// owner_indexes.take_index_change(IndexChange::Join(new_subscriber, None));
 /// // Once the client's task ends:
 /// let disconnect_reason = subscriber_template.disconnect_reason();
@@ -309,8 +331,8 @@ pub struct IndexedSubscriber {
     session_id: usize,
     /// The client's filter, which makes the exact match for each candidate message.
     client_filter: Arc<Filter>,
-    /// The filter's index keys, which the indexed subscriber is indexed under.
-    index_keys: Arc<[IndexKey]>,
+    /// What the indexed subscriber claims for its filter.
+    index_claims: Arc<IndexClaims>,
     /// The client's Subscribe queue.
     stream_tx: SubscribeSender,
     /// The client's cancellation token, cancelled when an owner disconnects the client.
@@ -350,7 +372,7 @@ impl IndexedSubscriber {
         Self {
             session_id,
             client_filter: Arc::default(),
-            index_keys: Arc::default(),
+            index_claims: Arc::default(),
             stream_tx: stream_tx.clone(),
             cancellation_token: cancellation_token.clone(),
             disconnect_reason: Arc::default(),
@@ -366,16 +388,20 @@ impl IndexedSubscriber {
     /// # Arguments
     ///
     /// * `client_filter` - The client's filter.
-    /// * `index_keys` - The filter's index keys, from [`Filter::index_keys`].
+    /// * `index_claims` - The filter's claims, from [`Filter::index_claims`].
     ///
     /// # Returns
     ///
     /// The copy, which shares this indexed subscriber's queue, cancellation token, disconnect
     /// reason and sent counters.
-    pub fn with_filter(&self, client_filter: &Arc<Filter>, index_keys: &Arc<[IndexKey]>) -> Self {
+    pub fn with_filter(
+        &self,
+        client_filter: &Arc<Filter>,
+        index_claims: &Arc<IndexClaims>,
+    ) -> Self {
         Self {
             client_filter: Arc::clone(client_filter),
-            index_keys: Arc::clone(index_keys),
+            index_claims: Arc::clone(index_claims),
             ..self.clone()
         }
     }
@@ -421,19 +447,30 @@ impl IndexedSubscriber {
                 .get_updates(delivered_message, Some(self.commitment_level()))
         }))
         .map_err(|_| DeliveryFailure::Panicked)?;
-        for filtered_update in filtered_updates {
-            match self.stream_tx.try_send(Ok(filtered_update)) {
-                Ok(()) => {
-                    self.message_sent_counter.inc();
-                    if delivered_message.is_program_buffer_update() {
-                        self.program_buffer_update_sent_counter.inc();
-                    }
+        let is_program_buffer = delivered_message.is_program_buffer_update();
+        filtered_updates
+            .into_iter()
+            .try_for_each(|filtered_update| self.queue_update(filtered_update, is_program_buffer))
+    }
+
+    /// Queues one update without waiting, and counts it.
+    #[inline]
+    fn queue_update(
+        &self,
+        filtered_update: FilteredUpdate,
+        is_program_buffer: bool,
+    ) -> Result<(), DeliveryFailure> {
+        match self.stream_tx.try_send(Ok(filtered_update)) {
+            Ok(()) => {
+                self.message_sent_counter.inc();
+                if is_program_buffer {
+                    self.program_buffer_update_sent_counter.inc();
                 }
-                Err(TrySendError::Full(_)) => return Err(DeliveryFailure::Full),
-                Err(TrySendError::Closed(_)) => return Err(DeliveryFailure::Closed),
+                Ok(())
             }
+            Err(TrySendError::Full(_)) => Err(DeliveryFailure::Full),
+            Err(TrySendError::Closed(_)) => Err(DeliveryFailure::Closed),
         }
-        Ok(())
     }
 
     /// Disconnects the client for `delivery_failure`: records the reason, closes the queue behind
@@ -481,15 +518,20 @@ struct StagedSubscriber {
     staging_sequence: u64,
 }
 
+/// Drops what a client leaves behind in a task of its own, since a long list takes milliseconds.
+fn drop_in_own_task(left_behind: impl Send + 'static) {
+    tokio::spawn(async move { drop(left_behind) });
+}
+
 /// Claims a retired slot still holds, released oldest first in index steps.
 struct ClaimsToRelease {
     /// The retired slot, free once these claims are released.
     retired_slot: u32,
-    /// The key list of the slot's last indexed subscriber.
-    index_keys: Arc<[IndexKey]>,
+    /// The claims of the slot's last indexed subscriber.
+    index_claims: Arc<IndexClaims>,
     /// How many of the keys, from the first, are released already.
     released_key_count: usize,
-    /// The end of the keys to release: the claims are those of `index_keys[..claimed_key_count]`.
+    /// The end of the claims to release, in the order of [`IndexClaims`].
     claimed_key_count: usize,
 }
 
@@ -540,6 +582,12 @@ pub fn for_each_index_key(keyed_message: &Message, mut visit_index_key: impl FnM
 pub struct ReversedIndex {
     /// Which slots claim each index key, and the hit words of the message being delivered.
     key_claim_index: KeyClaimIndex,
+    /// The account filters of every client, live or not yet.
+    account_dictionary: AccountDictionary,
+    /// The names of each slot's filters that match the account being delivered, by slot number.
+    matched_filters: Vec<FilteredUpdateFilters>,
+    /// The slots with such a filter. It keeps its capacity.
+    matched_slots: Vec<u32>,
     /// The live subscriber of each slot, by slot number: [`None`] for a free, staged or retired
     /// slot.
     slot_subscribers: Vec<Option<IndexedSubscriber>>,
@@ -562,6 +610,9 @@ impl ReversedIndex {
     pub fn new(commitment_level: CommitmentLevel) -> Self {
         Self {
             key_claim_index: KeyClaimIndex::default(),
+            account_dictionary: AccountDictionary::default(),
+            matched_filters: Vec::new(),
+            matched_slots: Vec::new(),
             slot_subscribers: Vec::new(),
             slot_session_ids: Vec::new(),
             free_slots: Vec::new(),
@@ -572,9 +623,10 @@ impl ReversedIndex {
         }
     }
 
-    /// Sets the entries gauge to how many index keys hold a claim.
+    /// Sets the entries gauge to how many index keys and account filter places hold a claim.
     fn publish_entries(&self) {
-        let claimed_key_count = self.key_claim_index.claimed_key_count();
+        let claimed_key_count =
+            self.key_claim_index.claimed_key_count() + self.account_dictionary.entry_count();
         self.entries_gauge.set(claimed_key_count as i64);
     }
 
@@ -588,6 +640,7 @@ impl ReversedIndex {
                 "a reversed index has at most 2^30 slots"
             );
             self.slot_subscribers.push(None);
+            self.matched_filters.push(FilteredUpdateFilters::new());
             self.slot_session_ids.push(session_id);
             self.key_claim_index.fit_slot(new_slot as u32);
             new_slot as u32
@@ -596,22 +649,33 @@ impl ReversedIndex {
         opened_slot
     }
 
-    /// Claims a key the slot does not claim yet; `true` when a table shard grew.
-    pub fn claim_index_key(&mut self, index_key: &IndexKey, claiming_slot: u32) -> bool {
-        let shard_grew = self
-            .key_claim_index
-            .claim_index_key(index_key, claiming_slot);
-        self.publish_entries();
-        shard_grew
+    /// Makes a claim the slot does not hold yet, by its number in the order of [`IndexClaims`];
+    /// `true` when a table shard grew.
+    pub fn make_claim(
+        &mut self,
+        index_claims: &IndexClaims,
+        claim_number: usize,
+        claiming_slot: u32,
+    ) -> bool {
+        let account_places = &index_claims.account_places;
+        if let Some(account_place) = account_places.get(claim_number) {
+            self.account_dictionary.insert(claiming_slot, account_place);
+            return false;
+        }
+        let index_key = &index_claims.index_keys[claim_number - account_places.len()];
+        self.key_claim_index
+            .claim_index_key(index_key, claiming_slot)
     }
 
-    /// Claims the keys for the slot, all at once.
-    pub fn claim_index_keys(&mut self, claiming_slot: u32, index_keys: &[IndexKey]) {
-        for index_key in index_keys {
-            self.key_claim_index
-                .claim_index_key(index_key, claiming_slot);
+    /// Releases a claim that [`ReversedIndex::make_claim`] made.
+    fn release_claim(&mut self, index_claims: &IndexClaims, claim_number: usize, slot: u32) {
+        let account_places = &index_claims.account_places;
+        if let Some(account_place) = account_places.get(claim_number) {
+            self.account_dictionary.remove(slot, account_place);
+            return;
         }
-        self.publish_entries();
+        let index_key = &index_claims.index_keys[claim_number - account_places.len()];
+        self.key_claim_index.release_index_key(index_key, slot);
     }
 
     /// Retires a slot that holds no live subscriber, and releases the claims of its claimed keys: the
@@ -619,16 +683,19 @@ impl ReversedIndex {
     pub fn retire_slot(
         &mut self,
         retired_slot: u32,
-        index_keys: &Arc<[IndexKey]>,
+        retired_subscriber: IndexedSubscriber,
         claimed_key_count: usize,
     ) {
         debug_assert!(self.slot_subscribers[retired_slot as usize].is_none());
-        let claimed_index_keys = &index_keys[..claimed_key_count];
+        drop_in_own_task(retired_subscriber.client_filter);
+        let index_claims = retired_subscriber.index_claims;
+        let index_keys = &index_claims.index_keys;
+        let first_per_kind_key =
+            index_keys.partition_point(|index_key| *index_key < IndexKey::Slots);
         let per_kind_start =
-            claimed_index_keys.partition_point(|index_key| *index_key < IndexKey::Slots);
-        for index_key in &claimed_index_keys[per_kind_start..] {
-            self.key_claim_index
-                .release_index_key(index_key, retired_slot);
+            (index_claims.account_places.len() + first_per_kind_key).min(claimed_key_count);
+        for claim_number in per_kind_start..claimed_key_count {
+            self.release_claim(&index_claims, claim_number, retired_slot);
         }
         self.publish_entries();
         if per_kind_start == 0 {
@@ -637,7 +704,7 @@ impl ReversedIndex {
         }
         self.claims_to_release.push_back(ClaimsToRelease {
             retired_slot,
-            index_keys: Arc::clone(index_keys),
+            index_claims,
             released_key_count: 0,
             claimed_key_count: per_kind_start,
         });
@@ -651,8 +718,8 @@ impl ReversedIndex {
         let Some(departed_subscriber) = self.slot_subscribers[departed_slot as usize].take() else {
             return;
         };
-        let index_keys = &departed_subscriber.index_keys;
-        self.retire_slot(departed_slot, index_keys, index_keys.len());
+        let claimed_key_count = departed_subscriber.index_claims.len();
+        self.retire_slot(departed_slot, departed_subscriber, claimed_key_count);
     }
 
     /// Puts `joined_subscriber` in the slot of the session's live subscriber when both hold the same
@@ -668,9 +735,12 @@ impl ReversedIndex {
             live_slot.and_then(|live_slot| self.slot_subscribers[*live_slot as usize].as_mut());
         match live_subscriber {
             Some(live_subscriber)
-                if Arc::ptr_eq(&live_subscriber.index_keys, &joined_subscriber.index_keys) =>
+                if Arc::ptr_eq(
+                    &live_subscriber.index_claims,
+                    &joined_subscriber.index_claims,
+                ) =>
             {
-                *live_subscriber = joined_subscriber;
+                drop_in_own_task(std::mem::replace(live_subscriber, joined_subscriber));
                 None
             }
             _ => Some(joined_subscriber),
@@ -687,8 +757,8 @@ impl ReversedIndex {
     ) {
         if let Err(delivery_failure) = drain_into_subscriber(broadcast_rx, &live_subscriber) {
             live_subscriber.disconnect_client(delivery_failure);
-            let index_keys = &live_subscriber.index_keys;
-            self.retire_slot(live_slot, index_keys, index_keys.len());
+            let claimed_key_count = live_subscriber.index_claims.len();
+            self.retire_slot(live_slot, live_subscriber, claimed_key_count);
             return;
         }
         let session_id = live_subscriber.session_id;
@@ -699,8 +769,8 @@ impl ReversedIndex {
         {
             if let Some(replaced_subscriber) = self.slot_subscribers[replaced_slot as usize].take()
             {
-                let index_keys = &replaced_subscriber.index_keys;
-                self.retire_slot(replaced_slot, index_keys, index_keys.len());
+                let claimed_key_count = replaced_subscriber.index_claims.len();
+                self.retire_slot(replaced_slot, replaced_subscriber, claimed_key_count);
             }
         }
     }
@@ -708,21 +778,21 @@ impl ReversedIndex {
     /// Releases up to `keys_per_step` claims of the oldest retired slot, and frees the slot once all
     /// are released; `true` if any claim waited.
     pub fn release_queued_claims(&mut self, keys_per_step: usize) -> bool {
-        let Some(claims_to_release) = self.claims_to_release.front_mut() else {
+        let Some(mut claims_to_release) = self.claims_to_release.pop_front() else {
             return false;
         };
-        let released_key_count = claims_to_release.released_key_count;
-        let release_end =
-            (released_key_count + keys_per_step).min(claims_to_release.claimed_key_count);
-        for index_key in &claims_to_release.index_keys[released_key_count..release_end] {
-            self.key_claim_index
-                .release_index_key(index_key, claims_to_release.retired_slot);
+        let retired_slot = claims_to_release.retired_slot;
+        let first_claim = claims_to_release.released_key_count;
+        let release_end = (first_claim + keys_per_step).min(claims_to_release.claimed_key_count);
+        for claim_number in first_claim..release_end {
+            self.release_claim(&claims_to_release.index_claims, claim_number, retired_slot);
         }
         claims_to_release.released_key_count = release_end;
         if release_end == claims_to_release.claimed_key_count {
-            let retired_slot = claims_to_release.retired_slot;
-            self.claims_to_release.pop_front();
             self.free_slots.push(retired_slot);
+            drop_in_own_task(claims_to_release);
+        } else {
+            self.claims_to_release.push_front(claims_to_release);
         }
         self.publish_entries();
         true
@@ -732,11 +802,15 @@ impl ReversedIndex {
     /// and counts each message that reaches a live subscriber as an index hit. A failed delivery
     /// departs that subscriber, so the batch releases only its per-kind keys.
     pub fn deliver_batch(&mut self, message_batch: &[Message]) {
-        if self.live_slots_by_session_id.is_empty() || !self.key_claim_index.holds_slot_claims() {
+        if self.live_slots_by_session_id.is_empty() {
             return;
         }
         let mut index_hit_count = 0;
         for delivered_message in message_batch {
+            if let Message::Account(account_message) = delivered_message {
+                index_hit_count += u64::from(self.deliver_account(account_message));
+                continue;
+            }
             if !self.key_claim_index.gather_hit_slots(delivered_message) {
                 continue;
             }
@@ -754,6 +828,42 @@ impl ReversedIndex {
         if index_hit_count > 0 {
             self.index_hit_counter.inc_by(index_hit_count);
         }
+    }
+
+    /// Queues an account's update to each live subscriber with a filter that it matches; `true` when
+    /// there is one.
+    fn deliver_account(&mut self, account_message: &Arc<MessageAccount>) -> bool {
+        let mut matched_slots = std::mem::take(&mut self.matched_slots);
+        self.account_dictionary
+            .find(&account_message.account, &mut |entry| {
+                let slot_filters = &mut self.matched_filters[entry.slot as usize];
+                if slot_filters.is_empty() {
+                    matched_slots.push(entry.slot);
+                }
+                slot_filters.push(entry.filter_name.clone());
+            });
+        matched_slots.sort_unstable();
+        let mut reached_live_subscriber = false;
+        for slot in matched_slots.drain(..) {
+            let filters = std::mem::take(&mut self.matched_filters[slot as usize]);
+            let Some(subscriber) = &self.slot_subscribers[slot as usize] else {
+                continue;
+            };
+            reached_live_subscriber = true;
+            let account_update = subscriber
+                .client_filter
+                .account_update(account_message, filters);
+            let is_program_buffer = account_message.account.is_program_buffer();
+            if let Err(delivery_failure) =
+                subscriber.queue_update(account_update, is_program_buffer)
+            {
+                subscriber.disconnect_client(delivery_failure);
+                let departed_session_id = subscriber.session_id;
+                self.depart_subscriber(departed_session_id);
+            }
+        }
+        self.matched_slots = matched_slots;
+        reached_live_subscriber
     }
 
     /// Makes the exact match for the slot's live subscriber, if any, and queues its updates;
@@ -788,7 +898,7 @@ impl ReversedIndex {
 /// let mut owner_indexes = OwnerIndexes::new(passthrough_subscriber_channels);
 /// owner_indexes.take_index_change(IndexChange::Prepare(new_subscriber.clone(), ready_tx));
 /// while owner_indexes.has_index_work() {
-///     owner_indexes.run_index_slice();
+///     owner_indexes.run_index_slice(|| false);
 /// }
 /// // The client got the answer on `ready_rx` and read `broadcast_rx` to the end.
 /// owner_indexes.take_index_change(IndexChange::Join(new_subscriber, Some(broadcast_rx)));
@@ -995,13 +1105,14 @@ impl OwnerIndexes {
     /// Runs one slice of index work.
     ///
     /// It runs index steps, the first one always, until no work is left, it has answered eight
-    /// preparations, or its [`IndexWorkLimits::slice_budget`] is spent. While any claim waits
+    /// preparations, its [`IndexWorkLimits::slice_budget`] is spent, or an update waits for the
+    /// owner, as `update_waits` tells. While any claim waits
     /// for release, a step releases claims, so releases run before claims. A step claims or
     /// releases at most [`IndexWorkLimits::keys_per_step`] keys, and a claim step ends right
     /// after a claim that may grow a shard of the index. The next idle slice can run one
     /// [`IndexWorkLimits::slice_interval`] after this one ends, and waiting work is overdue ten
     /// intervals after it ends.
-    pub fn run_index_slice(&mut self) {
+    pub fn run_index_slice(&mut self, update_waits: impl Fn() -> bool) {
         let slice_deadline = Instant::now() + self.index_work_limits.slice_budget;
         let mut answered_count = 0;
         let slice_end = loop {
@@ -1011,6 +1122,7 @@ impl OwnerIndexes {
             if index_step == IndexStep::NoWorkLeft
                 || answered_count == MAX_ANSWERS_PER_INDEX_SLICE
                 || step_end >= slice_deadline
+                || update_waits()
             {
                 break step_end;
             }
@@ -1050,7 +1162,7 @@ impl OwnerIndexes {
     ) {
         self.take_queued_index_changes(index_changes_rx);
         if self.index_slice_is_overdue() {
-            self.run_index_slice_and_reset_timer(index_slice_timer);
+            self.run_index_slice_and_reset_timer(index_slice_timer, || false);
         }
     }
 
@@ -1060,9 +1172,14 @@ impl OwnerIndexes {
     /// # Arguments
     ///
     /// * `index_slice_timer` - The owner's index slice timer.
+    /// * `update_waits` - Whether an update waits for the owner, which ends the slice.
     #[inline]
-    pub fn run_index_slice_and_reset_timer(&mut self, index_slice_timer: Pin<&mut Sleep>) {
-        self.run_index_slice();
+    pub fn run_index_slice_and_reset_timer(
+        &mut self,
+        index_slice_timer: Pin<&mut Sleep>,
+        update_waits: impl Fn() -> bool,
+    ) {
+        self.run_index_slice(update_waits);
         index_slice_timer.reset(self.next_index_slice_at());
     }
 
@@ -1111,18 +1228,23 @@ impl OwnerIndexes {
             };
             let staged_level = staged_subscriber.prepared_subscriber.commitment_level() as usize;
             let reversed_index = &mut self.reversed_indexes[staged_level];
-            let index_keys = &staged_subscriber.prepared_subscriber.index_keys;
+            let index_claims = &staged_subscriber.prepared_subscriber.index_claims;
             let claim_end =
-                (staged_subscriber.claimed_key_count + keys_per_step).min(index_keys.len());
+                (staged_subscriber.claimed_key_count + keys_per_step).min(index_claims.len());
             while staged_subscriber.claimed_key_count < claim_end {
-                let index_key = index_keys[staged_subscriber.claimed_key_count];
+                let claim_number = staged_subscriber.claimed_key_count;
                 staged_subscriber.claimed_key_count += 1;
                 // A shard growth moves that shard's keys, so the step ends with it.
-                if reversed_index.claim_index_key(&index_key, staged_subscriber.staged_slot) {
+                if reversed_index.make_claim(
+                    index_claims,
+                    claim_number,
+                    staged_subscriber.staged_slot,
+                ) {
                     break;
                 }
             }
-            if staged_subscriber.claimed_key_count < index_keys.len() {
+            reversed_index.publish_entries();
+            if staged_subscriber.claimed_key_count < index_claims.len() {
                 return IndexStep::Advanced;
             }
             self.staging_order.pop_front();
@@ -1181,10 +1303,9 @@ impl OwnerIndexes {
             return;
         };
         let staged_level = unstaged_subscriber.prepared_subscriber.commitment_level() as usize;
-        let index_keys = &unstaged_subscriber.prepared_subscriber.index_keys;
         self.reversed_indexes[staged_level].retire_slot(
             unstaged_subscriber.staged_slot,
-            index_keys,
+            unstaged_subscriber.prepared_subscriber,
             unstaged_subscriber.claimed_key_count,
         );
     }
@@ -1226,16 +1347,16 @@ impl OwnerIndexes {
         let mut staged_slot_and_claims = None;
         if let Some(staged_subscriber) = self.staged_subscribers_by_session_id.remove(&session_id) {
             let staged_level = staged_subscriber.prepared_subscriber.commitment_level() as usize;
-            let staged_keys = &staged_subscriber.prepared_subscriber.index_keys;
+            let staged_claims = &staged_subscriber.prepared_subscriber.index_claims;
             let staged_slot = staged_subscriber.staged_slot;
             if staged_level == joined_level
-                && Arc::ptr_eq(staged_keys, &joined_subscriber.index_keys)
+                && Arc::ptr_eq(staged_claims, &joined_subscriber.index_claims)
             {
                 staged_slot_and_claims = Some((staged_slot, staged_subscriber.claimed_key_count));
             } else {
                 self.reversed_indexes[staged_level].retire_slot(
                     staged_slot,
-                    staged_keys,
+                    staged_subscriber.prepared_subscriber,
                     staged_subscriber.claimed_key_count,
                 );
             }
@@ -1243,10 +1364,11 @@ impl OwnerIndexes {
         let reversed_index = &mut self.reversed_indexes[joined_level];
         let (joined_slot, claimed_key_count) =
             staged_slot_and_claims.unwrap_or_else(|| (reversed_index.open_slot(session_id), 0));
-        reversed_index.claim_index_keys(
-            joined_slot,
-            &joined_subscriber.index_keys[claimed_key_count..],
-        );
+        let index_claims = &joined_subscriber.index_claims;
+        for claim_number in claimed_key_count..index_claims.len() {
+            reversed_index.make_claim(index_claims, claim_number, joined_slot);
+        }
+        reversed_index.publish_entries();
         reversed_index.make_subscriber_live(joined_subscriber, joined_slot, broadcast_rx);
     }
 }
@@ -1327,10 +1449,7 @@ mod tests {
         let mut filter_names = FilterNames::new(64, 1024, Duration::from_secs(1));
         let client_filter =
             Arc::new(Filter::new(&request, &FilterLimits::default(), &mut filter_names).unwrap());
-        let index_keys: Arc<[IndexKey]> = client_filter
-            .index_keys()
-            .expect("an indexable filter")
-            .into();
+        let index_claims = Arc::new(client_filter.index_claims().expect("an indexable filter"));
         // With these scales every account update weighs 1, whatever its data.
         let weight_scales = WeightScales {
             account_data_unit: 0,
@@ -1341,7 +1460,7 @@ mod tests {
         let subscriber_template =
             IndexedSubscriber::new(0, subscriber_id, &stream_tx, &CancellationToken::new());
         (
-            subscriber_template.with_filter(&client_filter, &index_keys),
+            subscriber_template.with_filter(&client_filter, &index_claims),
             stream_rx,
         )
     }
